@@ -7,7 +7,7 @@ const { spawn } = require("node:child_process");
 
 const DEFAULT_PORT = 8765;
 const DEFAULT_POLL_INTERVAL_MS = 5000;
-const DEFAULT_STARTUP_TIMEOUT_MS = 12000;
+const DEFAULT_STARTUP_TIMEOUT_MS = 25000;
 const DEFAULT_STARTUP_POLL_MS = 350;
 
 function resolveBackendPort(env = process.env) {

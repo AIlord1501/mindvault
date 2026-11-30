@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parent
@@ -42,31 +44,38 @@ def main(argv: list[str] | None = None) -> int:
     """Validate settings and optionally start Uvicorn bound to 127.0.0.1."""
     if str(BACKEND_DIR) not in sys.path:
         sys.path.insert(0, str(BACKEND_DIR))
+    from app.core.autodiscover import apply_local_autodiscovery
     from app.core.config import Settings
+    from app.models.llm import create_llm_provider
 
     args = parse_args(argv)
+    models_dir = Path(os.getenv("MINDVAULT_MODELS_DIR", "data/models")).expanduser()
+    ollama_url = os.getenv("MINDVAULT_OLLAMA_BASE_URL", "http://127.0.0.1:11434").strip()
+    apply_local_autodiscovery(models_dir=models_dir, ollama_base_url=ollama_url)
+
     base = Settings.from_env()
     # Validate loopback bind constraints before Uvicorn loads the ASGI app.
-    settings = Settings(
-        app_name=base.app_name,
-        version=base.version,
+    settings = replace(
+        base,
         host=args.host if args.host is not None else base.host,
         port=args.port if args.port is not None else base.port,
-        data_dir=base.data_dir,
-        sqlite_path=base.sqlite_path,
-        chroma_dir=base.chroma_dir,
-        models_dir=base.models_dir,
-        embedding_model=base.embedding_model,
-        llm_model_path=base.llm_model_path,
-        offline_only=base.offline_only,
     )
 
     if args.check:
+        detected_ollama = settings.ollama_model
+        if settings.llm_provider == "ollama" and not detected_ollama:
+            provider = create_llm_provider(settings)
+            provider.is_available()
+            detected_ollama = provider.model_name
         summary = {
             "status": "ok",
             "host": settings.host,
             "port": settings.port,
             "offline_only": settings.offline_only,
+            "llm_provider": settings.llm_provider,
+            "ollama_model": detected_ollama,
+            "llm_model_path": settings.llm_model_path,
+            "embedding_model": settings.embedding_model,
             "data_dir": str(settings.data_dir),
         }
         print(json.dumps(summary))

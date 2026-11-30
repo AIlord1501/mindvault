@@ -75,6 +75,30 @@ def test_pdf_adapter_extracts_real_pdf_and_rejects_corrupt(tmp_path: Path) -> No
         adapter.extract(corrupt_pdf)
 
 
+def test_pdf_adapter_recovers_scanned_image_pdf_via_offline_ocr(tmp_path: Path) -> None:
+    """Image-only PDF pages invoke offline OCR fallback and recover page text."""
+    img_path = _create_sample_png(tmp_path / "scan_page.png")
+    scanned_pdf = tmp_path / "scanned.pdf"
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_image(fitz.Rect(20, 20, 200, 120), filename=str(img_path))
+    doc.save(str(scanned_pdf))
+    doc.close()
+
+    seen_paths: list[Path] = []
+
+    def _fake_ocr(paths: list[Path]) -> list[str]:
+        seen_paths.extend(paths)
+        return ["Recovered OCR heading and notes."]
+
+    adapter = PdfAdapter(ocr_fn=_fake_ocr)
+    res = adapter.extract(scanned_pdf)
+    assert len(seen_paths) == 1
+    assert res.text == "Recovered OCR heading and notes."
+    assert res.metadata["extractor"] == "pymupdf+custom_ocr"
+    assert any("Recovered text via offline OCR" in w for w in res.warnings)
+
+
 def test_pdf_adapter_degrades_when_pymupdf_unavailable(tmp_path: Path) -> None:
     def _missing_loader():
         raise AdapterUnavailableError("PyMuPDF missing")

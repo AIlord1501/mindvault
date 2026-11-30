@@ -414,3 +414,66 @@ test("workspace handles SSE streaming, citations, Socratic mode, graph, and sett
   renderGraphSvg(stand, { nodes: [], edges: [] }, { d3: d3Lite });
   assert.equal(stand.children[0].getAttribute("data-state"), "empty");
 });
+
+test("workspace reloads graph on dropdown change and surfaces structured API error", async () => {
+  const doc = createWorkspaceDoc();
+  const requestedUrls = [];
+  const ws = new WorkspaceController({
+    document: doc,
+    d3: d3Lite,
+    backendUrl: "http://127.0.0.1:8765",
+    fetch: async (url) => {
+      requestedUrls.push(url);
+      if (url.includes("/api/v1/ingest/file")) {
+        return {
+          ok: false,
+          status: 422,
+          json: async () => ({ error: "Empty extracted text after normalization." })
+        };
+      }
+      if (url.includes("/api/v1/documents")) {
+        return {
+          ok: true,
+          json: async () => ({
+            documents: [
+              {
+                id: "d-fail",
+                filename: "scan.pdf",
+                file_type: "pdf",
+                status: "failed",
+                chunk_count: 0,
+                metadata: { error: "Scanned PDF failed OCR" }
+              }
+            ]
+          })
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          graph_type: url.includes("citations") ? "citations" : "concepts",
+          nodes: [],
+          edges: [],
+          stats: { node_count: 0, edge_count: 0, orphan_count: 0 }
+        })
+      };
+    }
+  });
+  ws.wireUI();
+
+  const graphSel = doc.getElementById("graph-type-select");
+  graphSel.value = "citations";
+  graphSel.dispatchEvent({ type: "change" });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(requestedUrls.some((u) => u.includes("/api/v1/graph/citations")));
+
+  await assert.rejects(
+    () => ws.apiRequest("/api/v1/ingest/file", { method: "POST", body: "{}" }),
+    /Empty extracted text after normalization\./
+  );
+
+  await ws.loadDocuments();
+  const docsList = doc.getElementById("research-documents-list");
+  assert.match(docsList.children[0].children[0].textContent, /\[FAILED\] scan\.pdf/);
+  assert.equal(docsList.querySelector('[data-inspect-doc="d-fail"]'), null);
+});

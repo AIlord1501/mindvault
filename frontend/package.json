@@ -5,10 +5,12 @@
   "description": "Offline-first Electron desktop client for MindVault",
   "main": "main.js",
   "scripts": {
+    "postinstall": "node scripts/ensure-electron.js",
+    "prestart": "node scripts/ensure-electron.js",
     "start": "electron .",
     "dev": "electron . --dev",
     "test": "node --test tests/*.test.js",
-    "check": "node --check main.js && node --check backendManager.js && node --check preload.js && node --check renderer/js/d3-lite.js && node --check renderer/js/dashboard.js && node --check renderer/js/workspace.js && node --check renderer/js/app.js",
+    "check": "node --check main.js && node --check backendManager.js && node --check preload.js && node --check scripts/ensure-electron.js && node --check renderer/js/d3-lite.js && node --check renderer/js/dashboard.js && node --check renderer/js/workspace.js && node --check renderer/js/app.js",
     "pack": "electron-builder --dir",
     "dist": "electron-builder"
   },

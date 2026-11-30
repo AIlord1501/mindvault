@@ -18,6 +18,7 @@ def test_settings_from_env_and_ensure_local_dirs(
 ) -> None:
     """Settings.from_env should resolve local paths and create them on demand."""
     data_dir = tmp_path / "vault"
+    monkeypatch.delenv("MINDVAULT_LLM_PROVIDER", raising=False)
     monkeypatch.setenv("MINDVAULT_HOST", "127.0.0.1")
     monkeypatch.setenv("MINDVAULT_PORT", "8765")
     monkeypatch.setenv("MINDVAULT_DATA_DIR", str(data_dir))
@@ -27,6 +28,7 @@ def test_settings_from_env_and_ensure_local_dirs(
     settings = Settings.from_env()
     assert settings.host == "127.0.0.1"
     assert settings.port == 8765
+    assert settings.llm_provider == "ollama"
     assert settings.data_dir == data_dir
     assert settings.sqlite_path == data_dir / "mindvault.db"
     assert settings.chroma_dir == data_dir / "chroma"

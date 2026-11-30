@@ -11,18 +11,22 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+import app.models.llm as llm_module
 from app.chat.planner import analyze_and_plan_query
 from app.chat.prompts import build_chat_prompts, extract_answer_sections, sanitize_evidence_text
+from app.core.autodiscover import apply_local_autodiscovery
 from app.core.config import Settings
 from app.main import create_app
 from app.models.embeddings import BaseEmbeddingAdapter
 from app.models.llm import (
     BaseLLMProvider,
     CancelCheck,
+    ExtractiveFallbackLLMProvider,
     LlamaCppProvider,
     LLMCancelledError,
     LLMGenerationError,
     OllamaProvider,
+    _select_best_ollama_model,
 )
 
 
@@ -270,6 +274,27 @@ def test_ollama_provider_loopback_tags_and_streaming() -> None:
     assert ok_missing is False
     assert "not pulled locally" in (err_missing or "")
 
+    # Auto-detect first local model from /api/tags when model=""
+    auto_provider = OllamaProvider(
+        base_url="http://127.0.0.1:11434",
+        model="",
+        http_transport=transport,
+    )
+    assert auto_provider.is_available() == (True, None)
+    assert auto_provider.model_name == "llama3.2:latest"
+    assert auto_provider.generate(system_prompt="sys", user_prompt="usr") == "Local Ollama"
+
+    # Empty /api/tags reports clear local model installation message
+    empty_transport = httpx.MockTransport(lambda _req: httpx.Response(200, json={"models": []}))
+    empty_provider = OllamaProvider(
+        base_url="http://127.0.0.1:11434",
+        model="",
+        http_transport=empty_transport,
+    )
+    ok_empty, err_empty = empty_provider.is_available()
+    assert ok_empty is False
+    assert "No local Ollama models installed" in (err_empty or "")
+
 
 def test_prompts_hardening_modes_and_sections() -> None:
     """Prompts escape delimiter tags, differentiate modes, and extract sections."""
@@ -487,3 +512,125 @@ def test_chat_stream_sse_emits_error_and_done_on_failure(tmp_path: Path) -> None
     assert names[-1] == "done"
     err_payload = [p for name, p in events if name == "error"][0]
     assert "Simulated local inference crash" in str(err_payload["message"])
+
+
+def test_extractive_fallback_and_autodiscovery_without_remote_calls(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """ExtractiveFallbackLLMProvider and autodiscovery work cleanly offline."""
+    provider = ExtractiveFallbackLLMProvider()
+    assert provider.is_available() == (True, None)
+
+    belief_raw = provider.generate(
+        system_prompt="Extract factual beliefs and return JSON.",
+        user_prompt=(
+            "<vault_chunk>\n"
+            "SQLite WAL stores local chunks durably. "
+            "ChromaDB keeps chunk vectors on disk.\n"
+            "</vault_chunk>"
+        ),
+    )
+    belief_json = json.loads(belief_raw)
+    assert len(belief_json["beliefs"]) == 2
+
+    sys_full, usr_full = build_chat_prompts(
+        query="How are chunks stored?",
+        evidence_items=[
+            {
+                "label": "C1",
+                "filename": "storage.md",
+                "file_type": "markdown",
+                "epoch": 1,
+                "content": "SQLite WAL stores local chunks durably on disk.",
+            }
+        ],
+        subquestions=[],
+        answer_mode="full",
+        socratic=False,
+    )
+    answer = provider.generate(system_prompt=sys_full, user_prompt=usr_full)
+    assert "## Direct Answer" in answer
+    assert "[C1]" in answer
+
+    for key in (
+        "MINDVAULT_LLM_PROVIDER",
+        "MINDVAULT_LLM_MODEL_PATH",
+        "MINDVAULT_OLLAMA_MODEL",
+        "MINDVAULT_EMBEDDING_MODEL",
+    ):
+        monkeypatch.setenv(key, "")
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("MINDVAULT_AUTO_DISCOVER", "true")
+    monkeypatch.setenv("MINDVAULT_OLLAMA_AUTO_START", "0")
+
+    empty_models = tmp_path / "models"
+    empty_models.mkdir()
+    applied = apply_local_autodiscovery(
+        models_dir=empty_models,
+        ollama_base_url="http://127.0.0.1:19999",
+        hf_hub_dir=tmp_path / "no_hf",
+    )
+    assert applied.get("MINDVAULT_LLM_PROVIDER") == "extractive"
+
+
+def test_ollama_background_autostart_and_smart_model_selection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """OllamaProvider auto-starts daemon in background and prefers generative models."""
+    chosen = _select_best_ollama_model(
+        [
+            {"name": "nomic-embed-text:latest", "details": {"family": "nomic-bert"}},
+            {"name": "qwen2.5:7b", "details": {"family": "qwen2"}},
+        ]
+    )
+    assert chosen == "qwen2.5:7b"
+    assert _select_best_ollama_model([{"name": "nomic-embed-text:latest"}]) == (
+        "nomic-embed-text:latest"
+    )
+
+    state = {"awake": False, "spawned": 0}
+
+    def _fake_ensure(base_url: str, **_kwargs: object) -> bool:
+        assert base_url == "http://127.0.0.1:11434"
+        state["spawned"] += 1
+        state["awake"] = True
+        return True
+
+    monkeypatch.setattr(llm_module, "ensure_local_ollama_running", _fake_ensure)
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if not state["awake"]:
+            raise httpx.ConnectError("connection refused", request=request)
+        if request.url.path == "/api/tags":
+            return httpx.Response(
+                200,
+                json={
+                    "models": [
+                        {"name": "nomic-embed-text:latest", "details": {"family": "nomic-bert"}},
+                        {"name": "llama3.2:latest", "details": {"family": "llama"}},
+                    ]
+                },
+            )
+        if request.url.path == "/api/chat":
+            payload = json.loads(request.content.decode("utf-8"))
+            assert payload["model"] == "llama3.2:latest"
+            body = (
+                json.dumps({"message": {"content": "Auto-started "}, "done": False})
+                + "\n"
+                + json.dumps({"message": {"content": "Ollama"}, "done": True})
+                + "\n"
+            )
+            return httpx.Response(200, text=body)
+        return httpx.Response(404)
+
+    provider = OllamaProvider(
+        base_url="http://127.0.0.1:11434",
+        model="",
+        http_transport=httpx.MockTransport(_handler),
+        auto_start_daemon=True,
+    )
+    assert provider.is_available() == (True, None)
+    assert state["spawned"] == 1
+    assert provider.model_name == "llama3.2:latest"
+    assert provider.generate(system_prompt="sys", user_prompt="usr") == "Auto-started Ollama"

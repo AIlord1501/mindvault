@@ -90,7 +90,7 @@ All runtime paths and ports can be configured with environment variables:
 | `MINDVAULT_MAX_UPLOAD_SIZE_BYTES` | `52428800` | Maximum allowed file size per upload (50 MiB) |
 | `MINDVAULT_CHUNK_SIZE` | `1000` | Default target chunk size in characters |
 | `MINDVAULT_CHUNK_OVERLAP` | `150` | Default chunk overlap in characters |
-| `MINDVAULT_EMBEDDING_MODEL` | `""` | Optional local embedding model path/name (`local_files_only`) |
+| `MINDVAULT_EMBEDDING_MODEL` | `""` | Optional local embedding model path/name (auto-discovers cached local snapshot when unset) |
 | `MINDVAULT_EMBEDDING_BATCH_SIZE` | `32` | Batch size for local embedding generation and Chroma upserts |
 | `MINDVAULT_RETRIEVAL_TOP_K` | `10` | Default number of hybrid search results returned |
 | `MINDVAULT_RETRIEVAL_CANDIDATE_K` | `30` | Candidate pool size fetched from ChromaDB and BM25 before RRF |
@@ -98,15 +98,15 @@ All runtime paths and ports can be configured with environment variables:
 | `MINDVAULT_BM25_WEIGHT` | `0.4` | Weight assigned to BM25 lexical ranks in RRF fusion |
 | `MINDVAULT_RRF_K` | `60` | Reciprocal Rank Fusion smoothing constant |
 | `MINDVAULT_RERANK_ENABLED` | `true` | Enable deterministic local phrase/coverage reranking |
-| `MINDVAULT_LLM_PROVIDER` | `llamacpp` | Local LLM backend (`llamacpp` or `ollama`) |
+| `MINDVAULT_LLM_PROVIDER` | `ollama` | Local LLM backend (`ollama` or `llamacpp`) |
 | `MINDVAULT_LLM_MODEL_PATH` | `""` | Optional local GGUF model file path |
 | `MINDVAULT_LLM_CONTEXT_SIZE` | `4096` | Context window size for local llama.cpp inference |
 | `MINDVAULT_LLM_MAX_TOKENS` | `1024` | Upper token limit per generated answer |
 | `MINDVAULT_LLM_TEMPERATURE` | `0.2` | Sampling temperature (`0.0` - `2.0`) |
 | `MINDVAULT_LLM_N_GPU_LAYERS` | `0` | GPU offload layers for llama.cpp (`0` = CPU only) |
 | `MINDVAULT_OLLAMA_BASE_URL` | `http://127.0.0.1:11434` | Loopback-only local Ollama endpoint |
-| `MINDVAULT_OLLAMA_MODEL` | `""` | Local Ollama model tag (must exist locally; no remote pulls) |
-| `MINDVAULT_OLLAMA_TIMEOUT_SECONDS` | `30.0` | Timeout in seconds for local Ollama requests |
+| `MINDVAULT_OLLAMA_MODEL` | `""` | Optional local Ollama model tag (starts `ollama serve` in background & selects any local model when unset; never pulls) |
+| `MINDVAULT_OLLAMA_TIMEOUT_SECONDS` | `120.0` | Timeout in seconds for local Ollama requests |
 | `MINDVAULT_CHAT_MAX_SUBQUESTIONS` | `3` | Maximum subquestions per decomposed complex query (1-5) |
 | `MINDVAULT_CHAT_MAX_CONTEXT_CHUNKS` | `12` | Maximum grounded chunks injected into a chat prompt |
 | `MINDVAULT_BELIEF_DEDUP_THRESHOLD` | `0.90` | Cosine similarity threshold for deduplicating extracted beliefs |

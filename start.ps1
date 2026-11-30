@@ -42,6 +42,65 @@ function Resolve-Npm {
     return $cmd.Source
 }
 
+function Ensure-ElectronBinary([string]$PythonExe, [string]$FrontendDir) {
+    $elDir = Join-Path $FrontendDir "node_modules\electron"
+    $elExe = Join-Path $elDir "dist\electron.exe"
+    if (-not (Test-Path (Join-Path $elDir "index.js")) -or (Test-Path $elExe)) {
+        return
+    }
+    Write-Host "==> Finishing Electron binary extraction from local cache..."
+    @'
+import os, pathlib, shutil, zipfile, sys
+cache_dir = pathlib.Path(os.environ.get("LOCALAPPDATA", ""), "electron", "Cache")
+zips = sorted(cache_dir.rglob("electron-v*-win32-x64.zip")) if cache_dir.is_dir() else []
+if not zips:
+    sys.exit(1)
+el = pathlib.Path(sys.argv[1])
+dist = el / "dist"
+dist.mkdir(parents=True, exist_ok=True)
+with zipfile.ZipFile(zips[-1]) as zf:
+    zf.extractall(dist)
+dts = dist / "electron.d.ts"
+if dts.exists():
+    shutil.move(str(dts), str(el / "electron.d.ts"))
+(el / "path.txt").write_text("electron.exe", encoding="utf-8")
+'@ | & $PythonExe - $elDir
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path $elExe)) {
+        throw "Electron binary is missing. Run 'cd frontend; npm install' or use Node 20/22 LTS."
+    }
+}
+
+function Ensure-LocalOllamaBackground {
+    $autoStart = $env:MINDVAULT_OLLAMA_AUTO_START
+    if ($autoStart -and @("0", "false", "no", "off") -contains $autoStart.Trim().ToLowerInvariant()) {
+        return
+    }
+    $baseUrl = if ($env:MINDVAULT_OLLAMA_BASE_URL) { $env:MINDVAULT_OLLAMA_BASE_URL.TrimEnd("/") } else { "http://127.0.0.1:11434" }
+    try {
+        $null = Invoke-RestMethod -Uri "$baseUrl/api/tags" -TimeoutSec 2
+        return
+    } catch {
+        # Ollama not listening yet; locate local binary and start headless in background.
+    }
+
+    $ollamaCmd = Get-Command ollama -ErrorAction SilentlyContinue
+    $ollamaExe = if ($ollamaCmd) { $ollamaCmd.Source } else { Join-Path $env:LOCALAPPDATA "Programs\Ollama\ollama.exe" }
+    if (-not $ollamaExe -or -not (Test-Path $ollamaExe)) {
+        return
+    }
+
+    Write-Host "==> Starting local Ollama daemon in background..."
+    Start-Process -FilePath $ollamaExe -ArgumentList @("serve") -WindowStyle Hidden | Out-Null
+    for ($i = 0; $i -lt 12; $i++) {
+        try {
+            $null = Invoke-RestMethod -Uri "$baseUrl/api/tags" -TimeoutSec 1
+            return
+        } catch {
+            Start-Sleep -Milliseconds 350
+        }
+    }
+}
+
 try {
     $PythonExe = Resolve-Python
 
@@ -53,6 +112,8 @@ try {
         exit $LASTEXITCODE
     }
 
+    Ensure-LocalOllamaBackground
+
     if ($BackendOnly) {
         Write-Host "==> Starting MindVault backend strictly on http://127.0.0.1:8765 ..."
         & $PythonExe (Join-Path $RepoRoot "run.py")
@@ -61,6 +122,7 @@ try {
 
     $NpmExe = Resolve-Npm
     $FrontendDir = Join-Path $RepoRoot "frontend"
+    Ensure-ElectronBinary -PythonExe $PythonExe -FrontendDir $FrontendDir
 
     if ($FrontendOnly) {
         Write-Host "==> Starting MindVault Electron desktop shell..."

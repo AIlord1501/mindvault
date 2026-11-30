@@ -87,6 +87,8 @@ class SentenceTransformerEmbeddingAdapter(BaseEmbeddingAdapter):
     def _load_sentence_transformer_cls(self) -> Any:
         if self._loader is not None:
             return self._loader
+        os.environ.setdefault("USE_TF", "0")
+        os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "3")
         try:
             mod = importlib.import_module("sentence_transformers")
             return mod.SentenceTransformer
@@ -110,6 +112,11 @@ class SentenceTransformerEmbeddingAdapter(BaseEmbeddingAdapter):
                 if self._offline_only:
                     os.environ["HF_HUB_OFFLINE"] = "1"
                     os.environ["TRANSFORMERS_OFFLINE"] = "1"
+                # Avoid slow TensorFlow initialization during Torch-based model loads.
+                os.environ.setdefault("USE_TF", "0")
+                os.environ.setdefault("USE_TORCH", "1")
+                os.environ.setdefault("TRANSFORMERS_NO_TF", "1")
+                os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "3")
 
                 st_cls = self._load_sentence_transformer_cls()
                 try:

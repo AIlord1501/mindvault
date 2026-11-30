@@ -406,3 +406,37 @@ def test_incremental_updates_rebuild_and_deletion_consistency(tmp_path: Path) ->
         cit_after = client.get("/api/v1/graph/citations").json()
         cit_ids = {n["id"] for n in cit_after["nodes"]}
         assert d1 not in cit_ids and d2 in cit_ids and d3 in cit_ids
+
+
+def test_concept_graph_lexical_similarity_fallback_without_vectors(tmp_path: Path) -> None:
+    """Concept graph builds bounded lexical similar_chunk edges when Chroma has no vectors."""
+    app = create_app(_make_settings(tmp_path))
+    with TestClient(app) as client:
+        r1 = client.post(
+            "/api/v1/ingest/file",
+            files={
+                "file": (
+                    "lex_a.md",
+                    b"Graph retrieval pipeline indexes local markdown chunks cleanly.",
+                    "text/markdown",
+                )
+            },
+            data={"epoch": "1"},
+        )
+        r2 = client.post(
+            "/api/v1/ingest/file",
+            files={
+                "file": (
+                    "lex_b.md",
+                    b"Graph retrieval pipeline links local markdown chunks together.",
+                    "text/markdown",
+                )
+            },
+            data={"epoch": "2"},
+        )
+        assert r1.status_code == 201 and r2.status_code == 201
+
+        concepts = client.get("/api/v1/graph/concepts?edge_type=similar_chunk").json()
+        assert concepts["stats"]["node_count"] == 2
+        assert concepts["stats"]["edge_count"] == 1
+        assert concepts["edges"][0]["edge_type"] == "similar_chunk"

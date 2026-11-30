@@ -10,7 +10,41 @@ from urllib.parse import urlparse
 ALLOWED_HOSTS = frozenset({"127.0.0.1"})
 ALLOWED_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost"})
 ALLOWED_LOG_LEVELS = frozenset({"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"})
-ALLOWED_LLM_PROVIDERS = frozenset({"llamacpp", "ollama"})
+ALLOWED_LLM_PROVIDERS = frozenset({"llamacpp", "ollama", "extractive"})
+DEFAULT_LOCAL_EMBEDDING_CANDIDATES: tuple[str, ...] = (
+    "BAAI/bge-small-en-v1.5",
+    "sentence-transformers/all-MiniLM-L6-v2",
+)
+
+
+def _discover_cached_hf_snapshot(
+    candidates: tuple[str, ...] = DEFAULT_LOCAL_EMBEDDING_CANDIDATES,
+) -> str:
+    """Return path to a complete local HuggingFace embedding snapshot if cached."""
+    hub_env = os.getenv("HUGGINGFACE_HUB_CACHE", "").strip()
+    hf_home = os.getenv("HF_HOME", "").strip()
+    if hub_env:
+        hub_dir = Path(hub_env).expanduser()
+    elif hf_home:
+        hub_dir = Path(hf_home).expanduser() / "hub"
+    else:
+        hub_dir = Path.home() / ".cache" / "huggingface" / "hub"
+
+    if not hub_dir.is_dir():
+        return ""
+
+    for repo_id in candidates:
+        repo_dir = hub_dir / f"models--{repo_id.replace('/', '--')}" / "snapshots"
+        if not repo_dir.is_dir():
+            continue
+        for snap_dir in sorted(repo_dir.iterdir(), reverse=True):
+            if not snap_dir.is_dir() or not (snap_dir / "config.json").is_file():
+                continue
+            if (snap_dir / "model.safetensors").is_file() or (
+                snap_dir / "pytorch_model.bin"
+            ).is_file():
+                return str(snap_dir)
+    return ""
 
 
 def validate_loopback_http_url(url: str, field_name: str = "url") -> str:
@@ -267,7 +301,7 @@ class Settings:
         rrf_k = _parse_int("MINDVAULT_RRF_K", 60)
         rerank_enabled = _parse_bool(os.getenv("MINDVAULT_RERANK_ENABLED", "true"), default=True)
 
-        llm_provider = os.getenv("MINDVAULT_LLM_PROVIDER", "llamacpp").strip()
+        llm_provider = os.getenv("MINDVAULT_LLM_PROVIDER", "ollama").strip()
         llm_model_path = os.getenv("MINDVAULT_LLM_MODEL_PATH", "").strip()
         llm_context_size = _parse_int("MINDVAULT_LLM_CONTEXT_SIZE", 4096)
         llm_max_tokens = _parse_int("MINDVAULT_LLM_MAX_TOKENS", 1024)
@@ -275,7 +309,7 @@ class Settings:
         llm_n_gpu_layers = _parse_int("MINDVAULT_LLM_N_GPU_LAYERS", 0)
         ollama_base_url = os.getenv("MINDVAULT_OLLAMA_BASE_URL", "http://127.0.0.1:11434").strip()
         ollama_model = os.getenv("MINDVAULT_OLLAMA_MODEL", "").strip()
-        ollama_timeout_seconds = _parse_float("MINDVAULT_OLLAMA_TIMEOUT_SECONDS", 30.0)
+        ollama_timeout_seconds = _parse_float("MINDVAULT_OLLAMA_TIMEOUT_SECONDS", 120.0)
         chat_max_subquestions = _parse_int("MINDVAULT_CHAT_MAX_SUBQUESTIONS", 3)
         chat_max_context_chunks = _parse_int("MINDVAULT_CHAT_MAX_CONTEXT_CHUNKS", 12)
         belief_dedup_threshold = _parse_float("MINDVAULT_BELIEF_DEDUP_THRESHOLD", 0.90)
@@ -344,10 +378,16 @@ class Settings:
 
         log_level = os.getenv("MINDVAULT_LOG_LEVEL", "INFO").strip()
         log_to_file = _parse_bool(os.getenv("MINDVAULT_LOG_TO_FILE", "false"), default=False)
-        embedding_model = os.getenv("MINDVAULT_EMBEDDING_MODEL", "").strip()
         whisper_model_path = os.getenv("MINDVAULT_WHISPER_MODEL_PATH", "").strip()
         tesseract_cmd = os.getenv("MINDVAULT_TESSERACT_CMD", "").strip()
         offline_only = _parse_bool(os.getenv("MINDVAULT_OFFLINE_ONLY", "true"), default=True)
+        raw_emb_env = os.getenv("MINDVAULT_EMBEDDING_MODEL")
+        if raw_emb_env is not None and raw_emb_env.strip():
+            embedding_model = raw_emb_env.strip()
+        elif offline_only:
+            embedding_model = _discover_cached_hf_snapshot()
+        else:
+            embedding_model = ""
 
         return cls(
             host=host,

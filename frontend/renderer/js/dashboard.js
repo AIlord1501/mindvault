@@ -590,8 +590,9 @@
         let message = `Request failed (${response.status})`;
         try {
           const errBody = await response.json();
-          if (errBody && (errBody.detail || errBody.message)) {
-            message = String(errBody.detail || errBody.message);
+          if (errBody && (errBody.detail || errBody.error || errBody.message)) {
+            const rawDetail = errBody.detail || errBody.error || errBody.message;
+            message = typeof rawDetail === "string" ? rawDetail : JSON.stringify(rawDetail);
           }
         } catch (_ignored) {
           // Use status fallback

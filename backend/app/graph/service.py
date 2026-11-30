@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import math
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -24,6 +25,46 @@ CITATION_EDGE_TYPES = frozenset(
 
 _MD_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)#?\s]+)(?:[#?][^)]*)?\)")
 _WIKI_LINK_RE = re.compile(r"\[\[([^\]|#]+?)(?:[|#][^\]]*)?\]\]")
+_LEX_TOKEN_RE = re.compile(r"[a-z0-9_]{3,}")
+_LEX_STOPWORDS = frozenset(
+    {
+        "about",
+        "also",
+        "and",
+        "are",
+        "but",
+        "can",
+        "for",
+        "from",
+        "has",
+        "have",
+        "into",
+        "its",
+        "more",
+        "not",
+        "our",
+        "that",
+        "the",
+        "their",
+        "then",
+        "there",
+        "these",
+        "this",
+        "those",
+        "use",
+        "using",
+        "was",
+        "were",
+        "what",
+        "when",
+        "where",
+        "which",
+        "will",
+        "with",
+        "you",
+        "your",
+    }
+)
 
 
 def extract_cross_reference_doc_ids(
@@ -79,6 +120,101 @@ class GraphService:
         self._repo = repo
         self._vector_store = vector_store
 
+    def _compute_lexical_similar_chunk_edges(
+        self,
+        *,
+        chunk_ids: list[str],
+        threshold: float,
+        max_neighbors: int,
+        created_at: str,
+    ) -> list[tuple[str, str, str, float, str]]:
+        """Build bounded TF-IDF cosine similar_chunk edges when vector embeddings are absent."""
+        target_set = set(chunk_ids)
+        all_chunks = self._repo.list_indexed_chunks_for_rebuild()
+        if len(all_chunks) < 2 or not target_set:
+            return []
+
+        tokenized: dict[str, Counter[str]] = {}
+        doc_freq: Counter[str] = Counter()
+        for row in all_chunks:
+            cid = str(row["id"])
+            tokens = [
+                tok
+                for tok in _LEX_TOKEN_RE.findall(str(row.get("content", "")).lower())
+                if tok not in _LEX_STOPWORDS
+            ]
+            if not tokens:
+                continue
+            counts = Counter(tokens)
+            tokenized[cid] = counts
+            for tok in counts:
+                doc_freq[tok] += 1
+
+        n_docs = len(tokenized)
+        if n_docs < 2:
+            return []
+
+        max_df = int(n_docs * 0.80) if n_docs >= 5 else n_docs
+        tfidf_vecs: dict[str, dict[str, float]] = {}
+        postings: dict[str, list[str]] = defaultdict(list)
+
+        for cid, counts in tokenized.items():
+            vec: dict[str, float] = {}
+            sq_sum = 0.0
+            for tok, tf in counts.items():
+                df = doc_freq[tok]
+                if df > max_df and n_docs >= 5:
+                    continue
+                idf = math.log((n_docs + 1.0) / (df + 1.0)) + 1.0
+                weight = (1.0 + math.log(tf)) * idf
+                vec[tok] = weight
+                sq_sum += weight * weight
+            if sq_sum <= 0.0:
+                continue
+            norm = math.sqrt(sq_sum)
+            unit_vec = {tok: w / norm for tok, w in vec.items()}
+            tfidf_vecs[cid] = unit_vec
+            for tok in unit_vec:
+                postings[tok].append(cid)
+
+        lex_threshold = min(float(threshold), 0.25)
+        best_pairs: dict[tuple[str, str], float] = {}
+        candidate_cap = max(max_neighbors * 6, 32)
+
+        for src_id in chunk_ids:
+            src_vec = tfidf_vecs.get(src_id)
+            if not src_vec:
+                continue
+            shared_candidates: Counter[str] = Counter()
+            for tok in src_vec:
+                for peer_id in postings.get(tok, ()):
+                    if peer_id != src_id:
+                        shared_candidates[peer_id] += 1
+
+            scored_peers: list[tuple[float, str]] = []
+            for peer_id, _shared in shared_candidates.most_common(candidate_cap):
+                peer_vec = tfidf_vecs.get(peer_id)
+                if not peer_vec:
+                    continue
+                if len(src_vec) <= len(peer_vec):
+                    sim = sum(w * peer_vec.get(tok, 0.0) for tok, w in src_vec.items())
+                else:
+                    sim = sum(w * src_vec.get(tok, 0.0) for tok, w in peer_vec.items())
+                if sim >= lex_threshold:
+                    scored_peers.append((sim, peer_id))
+
+            scored_peers.sort(key=lambda item: (-item[0], item[1]))
+            for sim, tgt_id in scored_peers[:max_neighbors]:
+                pair = (src_id, tgt_id) if src_id < tgt_id else (tgt_id, src_id)
+                prev = best_pairs.get(pair)
+                if prev is None or sim > prev:
+                    best_pairs[pair] = sim
+
+        return [
+            (pair[0], pair[1], "similar_chunk", round(sim, 6), created_at)
+            for pair, sim in best_pairs.items()
+        ]
+
     def _compute_similar_chunk_edges(
         self,
         *,
@@ -93,7 +229,13 @@ class GraphService:
         vec_map = self._vector_store.get_embeddings(chunk_ids)
         ordered_ids = [cid for cid in chunk_ids if cid in vec_map]
         if not ordered_ids:
-            return [], 0
+            lex_edges = self._compute_lexical_similar_chunk_edges(
+                chunk_ids=chunk_ids,
+                threshold=threshold,
+                max_neighbors=max_neighbors,
+                created_at=created_at,
+            )
+            return lex_edges, 0
 
         query_vecs = [vec_map[cid] for cid in ordered_ids]
         neighbor_lists = self._vector_store.query_neighbors(query_vecs, top_k=max_neighbors)

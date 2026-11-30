@@ -34,14 +34,15 @@ $env:MINDVAULT_LLM_CONTEXT_SIZE = "4096"
 $env:MINDVAULT_LLM_N_GPU_LAYERS = "0"
 ```
 
-### Option B: Loopback Ollama
+### Option B: Loopback Ollama (Default)
 
-MindVault strictly restricts `MINDVAULT_OLLAMA_BASE_URL` to `http://127.0.0.1:<port>` or `http://localhost:<port>` and never calls `/api/pull`.
+MindVault defaults `MINDVAULT_LLM_PROVIDER` to `ollama`, strictly restricts `MINDVAULT_OLLAMA_BASE_URL` to `http://127.0.0.1:<port>` or `http://localhost:<port>`, and never calls `/api/pull`. If Ollama is installed locally and not yet running, MindVault starts `ollama serve` headless in the background and dynamically uses any locally installed generative Ollama model when `MINDVAULT_OLLAMA_MODEL` is unset.
 
 ```powershell
 $env:MINDVAULT_LLM_PROVIDER = "ollama"
 $env:MINDVAULT_OLLAMA_BASE_URL = "http://127.0.0.1:11434"
-$env:MINDVAULT_OLLAMA_MODEL = "qwen2.5:7b"
+# Optional pin (auto-detected from local `ollama list` when omitted):
+$env:MINDVAULT_OLLAMA_MODEL = "deepseek-coder:6.7b"
 ```
 
 ## 3. Local NLI Cross-Encoder (Optional)
@@ -54,5 +55,5 @@ $env:MINDVAULT_NLI_MODEL_PATH = ".\data\models\deberta-v3-small-nli"
 
 ## 4. Optional Offline OCR & Whisper
 
-- **OCR (`pytesseract` + Tesseract):** Set `MINDVAULT_TESSERACT_CMD` if `tesseract` is not on `PATH`.
+- **Scanned PDFs & Image OCR:** Uses local Tesseract (`pytesseract`, configure `MINDVAULT_TESSERACT_CMD` if needed) and automatically falls back on Windows to the built-in offline WinRT `Windows.Media.Ocr.OcrEngine` for images and rasterized PDF pages.
 - **Audio (`faster-whisper`):** Set `MINDVAULT_WHISPER_MODEL_PATH` to a local CTranslate2 Whisper folder.

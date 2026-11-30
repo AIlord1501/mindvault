@@ -5,14 +5,165 @@ from __future__ import annotations
 import importlib
 import importlib.util
 import json
+import os
+import re
+import shutil
+import subprocess
+import sys
 import threading
+import time
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
+from urllib.parse import urlparse
 
 import httpx
 
 from app.core.config import Settings, validate_loopback_http_url
+
+_OLLAMA_SPAWN_LOCK = threading.Lock()
+_LAST_OLLAMA_SPAWN_AT = 0.0
+_OLLAMA_SPAWN_COOLDOWN_SECONDS = 15.0
+_TRUTHY_DISABLE = frozenset({"0", "false", "no", "off"})
+_EMBED_ONLY_FAMILIES = frozenset({"bert", "nomic-bert"})
+
+
+def find_local_ollama_binary() -> Optional[str]:
+    """Locate an installed local Ollama binary without network downloads."""
+    env_bin = os.getenv("MINDVAULT_OLLAMA_BIN", "").strip()
+    if env_bin:
+        candidate = Path(env_bin).expanduser()
+        if candidate.is_file():
+            return str(candidate)
+
+    on_path = shutil.which("ollama")
+    if on_path:
+        return on_path
+
+    candidates: list[Path] = []
+    if sys.platform == "win32":
+        local_app_data = os.getenv("LOCALAPPDATA", "").strip()
+        if local_app_data:
+            candidates.append(Path(local_app_data) / "Programs" / "Ollama" / "ollama.exe")
+        program_files = os.getenv("ProgramFiles", "").strip()
+        if program_files:
+            candidates.append(Path(program_files) / "Ollama" / "ollama.exe")
+    else:
+        candidates.extend(
+            [
+                Path("/usr/local/bin/ollama"),
+                Path("/opt/homebrew/bin/ollama"),
+                Path("/usr/bin/ollama"),
+            ]
+        )
+
+    for path in candidates:
+        if path.is_file():
+            return str(path)
+    return None
+
+
+def _probe_ollama_tags(base_url: str, timeout: float = 2.0) -> bool:
+    try:
+        with httpx.Client(base_url=base_url, timeout=timeout, trust_env=False) as client:
+            resp = client.get("/api/tags")
+        return resp.status_code == 200
+    except Exception:
+        return False
+
+
+def ensure_local_ollama_running(
+    base_url: str = "http://127.0.0.1:11434",
+    *,
+    startup_timeout_seconds: float = 8.0,
+    spawn_fn: Optional[Callable[..., Any]] = None,
+) -> bool:
+    """Start headless `ollama serve` on loopback if Ollama is installed and not yet running."""
+    global _LAST_OLLAMA_SPAWN_AT
+
+    try:
+        safe_url = validate_loopback_http_url(base_url, field_name="ollama_base_url")
+    except ValueError:
+        return False
+
+    if _probe_ollama_tags(safe_url, timeout=2.5):
+        return True
+
+    auto_raw = os.getenv("MINDVAULT_OLLAMA_AUTO_START", "true").strip().lower()
+    if auto_raw in _TRUTHY_DISABLE:
+        return False
+
+    with _OLLAMA_SPAWN_LOCK:
+        if _probe_ollama_tags(safe_url, timeout=2.0):
+            return True
+
+        now = time.monotonic()
+        if (
+            spawn_fn is None
+            and _LAST_OLLAMA_SPAWN_AT > 0.0
+            and (now - _LAST_OLLAMA_SPAWN_AT) < _OLLAMA_SPAWN_COOLDOWN_SECONDS
+        ):
+            return False
+
+        ollama_bin = find_local_ollama_binary()
+        if ollama_bin is None and spawn_fn is None:
+            return False
+
+        parsed = urlparse(safe_url)
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or 11434
+        child_env = {**os.environ, "OLLAMA_HOST": f"{host}:{port}"}
+        cmd = [ollama_bin or "ollama", "serve"]
+
+        try:
+            if spawn_fn is not None:
+                spawn_fn(cmd, env=child_env)
+            else:
+                kwargs: dict[str, Any] = {
+                    "env": child_env,
+                    "stdin": subprocess.DEVNULL,
+                    "stdout": subprocess.DEVNULL,
+                    "stderr": subprocess.DEVNULL,
+                    "shell": False,
+                }
+                if sys.platform == "win32":
+                    no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                    detached = getattr(subprocess, "DETACHED_PROCESS", 0)
+                    kwargs["creationflags"] = no_window | detached
+                else:
+                    kwargs["start_new_session"] = True
+                subprocess.Popen(cmd, **kwargs)
+                _LAST_OLLAMA_SPAWN_AT = time.monotonic()
+        except Exception:
+            return False
+
+    deadline = time.monotonic() + max(0.5, float(startup_timeout_seconds))
+    while time.monotonic() < deadline:
+        if _probe_ollama_tags(safe_url, timeout=1.5):
+            return True
+        time.sleep(0.35)
+    return _probe_ollama_tags(safe_url, timeout=1.5)
+
+
+def _select_best_ollama_model(models: list[Any]) -> str:
+    """Prefer the first generative Ollama model over embedding-only models."""
+    all_names: list[str] = []
+    for entry in models:
+        if not isinstance(entry, dict):
+            continue
+        name = str(entry.get("name") or "").strip()
+        if not name:
+            continue
+        all_names.append(name)
+        details = entry.get("details")
+        family = (
+            str(details.get("family") or "").strip().lower()
+            if isinstance(details, dict)
+            else ""
+        )
+        if "embed" not in name.lower() and family not in _EMBED_ONLY_FAMILIES:
+            return name
+    return all_names[0] if all_names else ""
 
 
 class LLMError(RuntimeError):
@@ -251,13 +402,18 @@ class OllamaProvider(BaseLLMProvider):
         model: str = "",
         timeout_seconds: float = 30.0,
         http_transport: Optional[httpx.BaseTransport] = None,
+        auto_start_daemon: Optional[bool] = None,
     ) -> None:
         self._base_url = validate_loopback_http_url(base_url, field_name="ollama_base_url")
-        self._model = model.strip()
+        self._configured_model = model.strip()
+        self._detected_model: Optional[str] = None
         self._timeout = float(timeout_seconds)
         if self._timeout <= 0.0:
             raise ValueError("timeout_seconds must be positive.")
         self._transport = http_transport
+        self._auto_start_daemon = (
+            (http_transport is None) if auto_start_daemon is None else bool(auto_start_daemon)
+        )
 
     @property
     def provider_name(self) -> str:
@@ -265,7 +421,7 @@ class OllamaProvider(BaseLLMProvider):
 
     @property
     def model_name(self) -> str:
-        return self._model
+        return self._configured_model or self._detected_model or ""
 
     def _make_client(self, timeout: Optional[float] = None) -> httpx.Client:
         # Disable proxy environment lookup so local Ollama traffic never leaves loopback.
@@ -277,30 +433,86 @@ class OllamaProvider(BaseLLMProvider):
         )
 
     def _matches_local_tag(self, available_names: list[str]) -> bool:
-        if self._model in available_names:
+        target = self._configured_model
+        if target in available_names:
             return True
-        target_base = self._model.split(":", 1)[0]
+        target_base = target.split(":", 1)[0]
         return any(name.split(":", 1)[0] == target_base for name in available_names)
 
-    def is_available(self) -> tuple[bool, Optional[str]]:
-        if not self._model:
-            return False, "No Ollama model configured. Set MINDVAULT_OLLAMA_MODEL."
+    def _fetch_local_models(
+        self,
+        *,
+        allow_autostart: bool = True,
+    ) -> tuple[Optional[list[Any]], Optional[str]]:
         try:
-            with self._make_client(timeout=min(2.0, self._timeout)) as client:
+            with self._make_client(timeout=min(3.0, self._timeout)) as client:
                 resp = client.get("/api/tags")
             if resp.status_code != 200:
-                return False, f"Local Ollama returned HTTP {resp.status_code} on /api/tags."
+                return None, f"Local Ollama returned HTTP {resp.status_code} on /api/tags."
             payload = resp.json()
             models = payload.get("models") or []
-            names = [str(m.get("name", "")) for m in models if isinstance(m, dict)]
+            return (models if isinstance(models, list) else []), None
+        except Exception as exc:
+            if allow_autostart and self._auto_start_daemon:
+                if ensure_local_ollama_running(self._base_url):
+                    return self._fetch_local_models(allow_autostart=False)
+            return None, f"Local Ollama is unreachable at {self._base_url}: {exc}"
+
+    def is_available(self) -> tuple[bool, Optional[str]]:
+        models, fetch_error = self._fetch_local_models()
+        if models is None:
+            return False, fetch_error
+
+        names = [str(m.get("name", "")).strip() for m in models if isinstance(m, dict)]
+        names = [n for n in names if n]
+
+        if self._configured_model:
             if not self._matches_local_tag(names):
                 return (
                     False,
-                    f"Ollama model '{self._model}' is not pulled locally (offline mode).",
+                    f"Ollama model '{self._configured_model}' is not pulled locally "
+                    "(offline mode).",
                 )
             return True, None
-        except Exception as exc:
-            return False, f"Local Ollama is unreachable at {self._base_url}: {exc}"
+
+        chosen = _select_best_ollama_model(models)
+        if not chosen:
+            return (
+                False,
+                "No local Ollama models installed. Run 'ollama pull <model>' "
+                "or set MINDVAULT_OLLAMA_MODEL.",
+            )
+        self._detected_model = chosen
+        return True, None
+
+    @staticmethod
+    def _iter_chat_response_tokens(
+        resp: httpx.Response,
+        cancel_check: Optional[CancelCheck],
+    ) -> Iterator[str]:
+        if resp.status_code != 200:
+            detail = resp.read().decode("utf-8", errors="replace")
+            raise LLMGenerationError(
+                f"Local Ollama returned HTTP {resp.status_code}: {detail[:300]}"
+            )
+        for line in resp.iter_lines():
+            _check_cancelled(cancel_check)
+            if not line:
+                continue
+            try:
+                data = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise LLMGenerationError(
+                    f"Invalid JSON frame from local Ollama: {exc}"
+                ) from exc
+            if "error" in data and data["error"]:
+                raise LLMGenerationError(str(data["error"]))
+            msg = data.get("message") or {}
+            piece = msg.get("content")
+            if isinstance(piece, str) and piece:
+                yield piece
+            if data.get("done") is True:
+                break
 
     def stream_generate(
         self,
@@ -312,58 +524,247 @@ class OllamaProvider(BaseLLMProvider):
         cancel_check: Optional[CancelCheck] = None,
     ) -> Iterator[str]:
         _check_cancelled(cancel_check)
-        if not self._model:
-            raise LLMUnavailableError("No Ollama model configured. Set MINDVAULT_OLLAMA_MODEL.")
-
-        req_body = {
-            "model": self._model,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-            "stream": True,
-            "options": {
-                "temperature": float(temperature),
-                "num_predict": max(1, int(max_tokens)),
-            },
-        }
+        active_model = self._configured_model or self._detected_model
+        if not active_model:
+            ok, reason = self.is_available()
+            active_model = self._configured_model or self._detected_model
+            if not ok or not active_model:
+                raise LLMUnavailableError(reason or "No local Ollama model available.")
 
         try:
+            req_body = {
+                "model": active_model,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                "stream": True,
+                "options": {
+                    "temperature": float(temperature),
+                    "num_predict": max(1, int(max_tokens)),
+                },
+            }
             with self._make_client() as client:
                 with client.stream("POST", "/api/chat", json=req_body) as resp:
-                    if resp.status_code != 200:
-                        detail = resp.read().decode("utf-8", errors="replace")
-                        raise LLMGenerationError(
-                            f"Local Ollama returned HTTP {resp.status_code}: {detail[:300]}"
-                        )
-                    for line in resp.iter_lines():
-                        _check_cancelled(cancel_check)
-                        if not line:
-                            continue
-                        try:
-                            data = json.loads(line)
-                        except json.JSONDecodeError as exc:
-                            raise LLMGenerationError(
-                                f"Invalid JSON frame from local Ollama: {exc}"
-                            ) from exc
-                        if "error" in data and data["error"]:
-                            raise LLMGenerationError(str(data["error"]))
-                        msg = data.get("message") or {}
-                        piece = msg.get("content")
-                        if isinstance(piece, str) and piece:
-                            yield piece
-                        if data.get("done") is True:
-                            break
+                    if resp.status_code == 404 and not self._configured_model:
+                        self._detected_model = None
+                        ok, _reason = self.is_available()
+                        retry_model = self._detected_model
+                        if ok and retry_model and retry_model != active_model:
+                            req_body["model"] = retry_model
+                            with client.stream("POST", "/api/chat", json=req_body) as retry_resp:
+                                yield from self._iter_chat_response_tokens(
+                                    retry_resp,
+                                    cancel_check,
+                                )
+                            return
+                    yield from self._iter_chat_response_tokens(resp, cancel_check)
         except LLMCancelledError:
             raise
         except LLMError:
             raise
         except httpx.HTTPError as exc:
+            if self._auto_start_daemon and ensure_local_ollama_running(self._base_url):
+                raise LLMUnavailableError(
+                    "Local Ollama restarted in background; please retry your query."
+                ) from exc
             raise LLMUnavailableError(
                 f"Failed communicating with local Ollama at {self._base_url}: {exc}"
             ) from exc
         except Exception as exc:
             raise LLMGenerationError(f"Ollama generation failed: {exc}") from exc
+
+
+_VAULT_CHUNK_RE = re.compile(r"<vault_chunk>(.*?)</vault_chunk>", re.DOTALL | re.IGNORECASE)
+_VAULT_EVIDENCE_RE = re.compile(
+    r'<vault_evidence\s+id="([^"]+)"[^>]*>(.*?)</vault_evidence>',
+    re.DOTALL | re.IGNORECASE,
+)
+_USER_QUESTION_RE = re.compile(r"User Question:\s*(.+)\Z", re.DOTALL | re.IGNORECASE)
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
+_TOKEN_RE = re.compile(r"[a-z0-9_]{2,}")
+_STOPWORDS = frozenset(
+    {
+        "about",
+        "and",
+        "are",
+        "for",
+        "from",
+        "have",
+        "how",
+        "into",
+        "that",
+        "the",
+        "this",
+        "what",
+        "when",
+        "where",
+        "which",
+        "who",
+        "why",
+        "with",
+    }
+)
+
+
+class ExtractiveFallbackLLMProvider(BaseLLMProvider):
+    """Offline deterministic fallback when no GGUF or local Ollama model is active."""
+
+    @property
+    def provider_name(self) -> str:
+        return "extractive"
+
+    @property
+    def model_name(self) -> str:
+        return "local-extractive-fallback"
+
+    def is_available(self) -> tuple[bool, Optional[str]]:
+        return True, None
+
+    @staticmethod
+    def _trim_words(text: str, max_words: int = 20) -> str:
+        words = " ".join((text or "").strip().split()).split()
+        if not words:
+            return ""
+        if len(words) > max_words:
+            words = words[:max_words]
+        cleaned = " ".join(words).strip(" ,;:-")
+        if cleaned and cleaned[-1] not in ".!?":
+            cleaned += "."
+        return cleaned
+
+    def _extract_beliefs_json(self, user_prompt: str) -> str:
+        match = _VAULT_CHUNK_RE.search(user_prompt or "")
+        body = match.group(1) if match else (user_prompt or "")
+        beliefs: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for raw_piece in _SENTENCE_SPLIT_RE.split(body):
+            words = raw_piece.strip().split()
+            if len(words) < 3:
+                continue
+            trimmed = self._trim_words(raw_piece, max_words=20)
+            key = trimmed.lower()
+            if not trimmed or key in seen:
+                continue
+            seen.add(key)
+            beliefs.append({"text": trimmed, "confidence": 0.72})
+            if len(beliefs) >= 5:
+                break
+        return json.dumps({"beliefs": beliefs})
+
+    @staticmethod
+    def _rank_evidence_sentences(
+        query: str,
+        sources: list[tuple[str, str]],
+        limit: int = 4,
+    ) -> list[tuple[str, str]]:
+        q_tokens = {
+            tok for tok in _TOKEN_RE.findall((query or "").lower()) if tok not in _STOPWORDS
+        }
+        scored: list[tuple[int, int, str, str]] = []
+        order = 0
+        for label, content in sources:
+            for piece in _SENTENCE_SPLIT_RE.split(content):
+                cleaned = " ".join(piece.split()).strip()
+                if len(cleaned) < 12:
+                    continue
+                s_tokens = set(_TOKEN_RE.findall(cleaned.lower()))
+                overlap = len(q_tokens & s_tokens) if q_tokens else 0
+                scored.append((overlap, -order, label, cleaned))
+                order += 1
+
+        if not scored:
+            return [
+                (label, " ".join(content.split())[:240].strip())
+                for label, content in sources[:limit]
+                if content.strip()
+            ]
+
+        scored.sort(key=lambda row: (-row[0], row[1]))
+        picked: list[tuple[str, str]] = []
+        seen_text: set[str] = set()
+        for _overlap, _neg_ord, label, sentence in scored:
+            norm = sentence.lower()
+            if norm in seen_text:
+                continue
+            seen_text.add(norm)
+            picked.append((label, sentence))
+            if len(picked) >= limit:
+                break
+        return picked
+
+    def _build_extractive_answer(self, system_prompt: str, user_prompt: str) -> str:
+        sources = [
+            (m.group(1).strip(), m.group(2).strip())
+            for m in _VAULT_EVIDENCE_RE.finditer(user_prompt or "")
+        ]
+        if not sources:
+            return (
+                "No matching notes were found in your local MindVault yet. "
+                "Ingest Markdown, TXT, PDF, or image notes in the Research tab first."
+            )
+
+        q_match = _USER_QUESTION_RE.search(user_prompt or "")
+        question = q_match.group(1).strip() if q_match else ""
+        sys_upper = (system_prompt or "").upper()
+        max_items = 2 if "ANSWER MODE: BRIEF." in sys_upper else 4
+        highlights = self._rank_evidence_sentences(question, sources, limit=max_items)
+        if not highlights:
+            highlights = [(lbl, " ".join(txt.split())[:220]) for lbl, txt in sources[:max_items]]
+
+        if "SOCRATIC MODE ENABLED" in sys_upper:
+            lead_label, lead_sentence = highlights[0]
+            lines = [
+                f"Your local notes highlight: {lead_sentence} [{lead_label}]",
+                "",
+                f"1. How does the claim from [{lead_label}] apply to your question?",
+                "2. What edge cases or competing assumptions in your vault might challenge it?",
+            ]
+            return "\n".join(lines)
+
+        if "ANSWER MODE: FULL." in sys_upper:
+            direct = " ".join(f"{sent} [{lbl}]" for lbl, sent in highlights[:2])
+            analysis = "\n".join(f"- {sent} [{lbl}]" for lbl, sent in highlights)
+            return "\n".join(
+                [
+                    "## Direct Answer",
+                    direct,
+                    "",
+                    "## Evidence & Analysis",
+                    analysis,
+                    "",
+                    "## Limitations & Open Questions",
+                    "Generated with local extractive synthesis (no GGUF or Ollama model active).",
+                ]
+            )
+
+        if "ANSWER MODE: BRIEF." in sys_upper:
+            return " ".join(f"{sent} [{lbl}]" for lbl, sent in highlights[:2])
+
+        bullet_lines = [f"- {sent} [{lbl}]" for lbl, sent in highlights]
+        return "\n".join(["Grounded findings from your local vault:", *bullet_lines])
+
+    def stream_generate(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        max_tokens: int = 512,
+        temperature: float = 0.2,
+        cancel_check: Optional[CancelCheck] = None,
+    ) -> Iterator[str]:
+        del max_tokens, temperature
+        _check_cancelled(cancel_check)
+        sys_lower = (system_prompt or "").lower()
+        if "extract" in sys_lower and "<vault_chunk>" in (user_prompt or "").lower():
+            yield self._extract_beliefs_json(user_prompt)
+            return
+
+        answer = self._build_extractive_answer(system_prompt, user_prompt)
+        words = answer.split(" ")
+        for idx, token in enumerate(words):
+            _check_cancelled(cancel_check)
+            yield token if idx == 0 else f" {token}"
 
 
 def create_llm_provider(settings: Settings) -> BaseLLMProvider:
@@ -374,6 +775,8 @@ def create_llm_provider(settings: Settings) -> BaseLLMProvider:
             model=settings.ollama_model,
             timeout_seconds=settings.ollama_timeout_seconds,
         )
+    if settings.llm_provider == "extractive":
+        return ExtractiveFallbackLLMProvider()
     return LlamaCppProvider(
         model_path=settings.llm_model_path,
         models_dir=settings.models_dir,

@@ -226,8 +226,9 @@
         let message = `HTTP ${response.status}`;
         try {
           const err = await response.json();
-          if (err && (err.detail || err.message)) {
-            message = String(err.detail || err.message);
+          if (err && (err.detail || err.error || err.message)) {
+            const rawDetail = err.detail || err.error || err.message;
+            message = typeof rawDetail === "string" ? rawDetail : JSON.stringify(rawDetail);
           }
         } catch (_ignored) {
           // Fallback to status message
@@ -275,8 +276,27 @@
       }
 
       // Graph controls
+      const graphType = this.doc.getElementById("graph-type-select");
+      const graphNodeType = this.doc.getElementById("graph-node-type");
+      const graphEdgeType = this.doc.getElementById("graph-edge-type");
+      const graphSearch = this.doc.getElementById("graph-search-input");
       const graphRefresh = this.doc.getElementById("graph-refresh-btn");
       const graphRebuild = this.doc.getElementById("graph-rebuild-btn");
+      [graphType, graphNodeType, graphEdgeType].forEach((sel) => {
+        if (sel) {
+          sel.addEventListener("change", () => {
+            void this.loadGraph();
+          });
+        }
+      });
+      if (graphSearch) {
+        graphSearch.addEventListener("keydown", (evt) => {
+          if (evt.key === "Enter") {
+            evt.preventDefault();
+            void this.loadGraph();
+          }
+        });
+      }
       if (graphRefresh) {
         graphRefresh.addEventListener("click", () => {
           void this.loadGraph();
@@ -293,6 +313,7 @@
       const fileInput = this.doc.getElementById("ingest-file-input");
       const browseBtn = this.doc.getElementById("ingest-browse-btn");
       const noteBtn = this.doc.getElementById("ingest-submit-note-btn");
+      const searchInput = this.doc.getElementById("research-search-input");
       const searchBtn = this.doc.getElementById("research-search-btn");
       const docsRefresh = this.doc.getElementById("research-refresh-btn");
 
@@ -330,6 +351,14 @@
       if (noteBtn) {
         noteBtn.addEventListener("click", () => {
           void this.ingestTextNote();
+        });
+      }
+      if (searchInput) {
+        searchInput.addEventListener("keydown", (evt) => {
+          if (evt.key === "Enter") {
+            evt.preventDefault();
+            void this.runHybridSearch();
+          }
         });
       }
       if (searchBtn) {
@@ -839,6 +868,9 @@
           statusEl.textContent = `Ingested '${res.filename}' (${res.chunk_count} chunk(s), status: ${res.status}).`;
         }
         await this.loadDocuments();
+        if (this.onAfterMutate) {
+          this.onAfterMutate();
+        }
       } catch (err) {
         if (statusEl) {
           statusEl.textContent = err ? err.message : "Failed to ingest note.";
@@ -865,27 +897,27 @@
         }
         docs.forEach((d) => {
           const item = createEl(this.doc, "div", "research-doc-row");
-          item.appendChild(
-            createEl(
-              this.doc,
-              "span",
-              "research-doc-name",
-              `${d.filename} (${d.file_type}, ${d.chunk_count} chunks)`
-            )
-          );
+          const isFailed = d.status && d.status !== "indexed";
+          const errDetail = d.metadata && d.metadata.error ? d.metadata.error : "0 extractable chunks";
+          const label = isFailed
+            ? `[${String(d.status).toUpperCase()}] ${d.filename} — ${errDetail}`
+            : `${d.filename} (${d.file_type}, ${d.chunk_count} chunks)`;
+          item.appendChild(createEl(this.doc, "span", "research-doc-name", label));
           const actions = createEl(this.doc, "div", "brief-controls");
-          const inspectBtn = createEl(this.doc, "button", "btn-secondary", "Inspect Chunks");
-          inspectBtn.type = "button";
-          inspectBtn.setAttribute("data-inspect-doc", d.id);
-          inspectBtn.addEventListener("click", () => {
-            void this.inspectDocumentChunks(d.id);
-          });
+          if (Number(d.chunk_count || 0) > 0) {
+            const inspectBtn = createEl(this.doc, "button", "btn-secondary", "Inspect Chunks");
+            inspectBtn.type = "button";
+            inspectBtn.setAttribute("data-inspect-doc", d.id);
+            inspectBtn.addEventListener("click", () => {
+              void this.inspectDocumentChunks(d.id);
+            });
+            actions.appendChild(inspectBtn);
+          }
           const delBtn = createEl(this.doc, "button", "btn-secondary", "Delete");
           delBtn.type = "button";
           delBtn.addEventListener("click", () => {
             void this.deleteDocument(d.id);
           });
-          actions.appendChild(inspectBtn);
           actions.appendChild(delBtn);
           item.appendChild(actions);
           listEl.appendChild(item);
@@ -965,6 +997,9 @@
           method: "DELETE"
         });
         await this.loadDocuments();
+        if (this.onAfterMutate) {
+          this.onAfterMutate();
+        }
       } catch (_ignored) {
         // Reload view silently
       }
