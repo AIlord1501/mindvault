@@ -504,3 +504,83 @@ def test_heuristic_nli_fallback_when_no_model_configured(tmp_path: Path) -> None
         assert body["nli_model"] == "heuristic-lexical-nli"
         assert len(body["warnings"]) >= 1
         assert len(body["contradictions"]) == 1
+
+
+def test_parse_belief_candidates_handles_markdown_fences_and_trailing_commas() -> None:
+    """Local code/chat models often emit fenced JSON or trailing commas."""
+    from app.beliefs.extractor import _parse_belief_candidates
+
+    raw = (
+        "```json\n"
+        '{"beliefs": [\n'
+        '  {"text": "SQLite WAL stores chunks locally.", "confidence": 0.92},\n'
+        '  {"text": "ChromaDB persists vectors on disk.", "confidence": 0.85},\n'
+        "]}\n"
+        "```"
+    )
+    items = _parse_belief_candidates(raw, max_items=5)
+    assert len(items) == 2
+    assert items[0][0] == "SQLite WAL stores chunks locally."
+    assert items[0][1] == pytest.approx(0.92)
+    assert items[1][0] == "ChromaDB persists vectors on disk."
+
+
+def test_resolve_contradiction_removes_contradicts_graph_edge_for_all_resolutions(
+    tmp_path: Path,
+) -> None:
+    """accept_newer and keep_both must clear stale contradicts edges from graph_edges."""
+    for resolution in ("accept_newer", "keep_both"):
+        case_dir = tmp_path / resolution
+        case_dir.mkdir(parents=True, exist_ok=True)
+        app = create_app(
+            _make_settings(case_dir),
+            embedding_adapter=_BeliefTopicEmbedder(),
+            llm_provider=_MockExtractionLLM(),
+            nli_adapter=_MockNLIAdapter(),
+        )
+        with TestClient(app) as client:
+            c1 = _ingest_and_get_chunk_id(client, "r1.md", "epoch_10_sqlite", epoch=10)
+            client.post(f"/api/v1/beliefs/extract/{c1}")
+            c2 = _ingest_and_get_chunk_id(client, "r2.md", "epoch_25_postgres", epoch=25)
+            r2 = client.post(f"/api/v1/beliefs/extract/{c2}").json()
+            con_id = r2["contradictions"][0]["id"]
+
+            before_edges = client.get("/api/v1/graph/concepts").json()["edges"]
+            assert any(e["edge_type"] == "contradicts" for e in before_edges)
+
+            res = client.post(
+                f"/api/v1/contradictions/{con_id}/resolve",
+                json={"resolution": resolution},
+            )
+            assert res.status_code == 200
+
+            after_edges = client.get("/api/v1/graph/concepts").json()["edges"]
+            assert not any(e["edge_type"] == "contradicts" for e in after_edges)
+            if resolution == "accept_newer":
+                assert any(e["edge_type"] == "supersedes" for e in after_edges)
+
+
+def test_heuristic_nli_detects_positive_replacement_and_db_swap_contradictions() -> None:
+    """Heuristic fallback flags positive atomic replacement claims without negation."""
+    from app.models.nli import HeuristicLexicalNLIAdapter
+
+    nli = HeuristicLexicalNLIAdapter()
+    scores = nli.predict_pairs(
+        [
+            (
+                "MindVault uses SQLite WAL for local chunk storage.",
+                "MindVault now exclusively uses PostgreSQL for chunk storage.",
+            ),
+            (
+                "The cache stores items in memory.",
+                "The cache instead keeps items on disk.",
+            ),
+            (
+                "MindVault stores chunks locally offline only.",
+                "MindVault stores chunks locally on disk.",
+            ),
+        ]
+    )
+    assert scores[0].dominant_label() == "contradiction"
+    assert scores[1].dominant_label() == "contradiction"
+    assert scores[2].dominant_label() != "contradiction"

@@ -741,6 +741,18 @@ class BeliefRepository:
                 (next_status, resolution, note, resolved_at, contradiction_id),
             )
 
+            # Any resolved or dismissed contradiction is no longer open, so remove its
+            # projected `contradicts` edge immediately instead of waiting for a graph rebuild.
+            conn.execute(
+                """
+                DELETE FROM graph_edges
+                WHERE edge_type = 'contradicts'
+                  AND ((source_id = ? AND target_id = ?)
+                    OR (source_id = ? AND target_id = ?))
+                """,
+                (older_id, newer_id, newer_id, older_id),
+            )
+
             if resolution == "accept_newer":
                 conn.execute(
                     """
@@ -793,15 +805,6 @@ class BeliefRepository:
                 self._sync_belief_active_if_resolved(conn, newer_id, resolved_at)
 
             elif resolution == "false_positive":
-                conn.execute(
-                    """
-                    DELETE FROM graph_edges
-                    WHERE edge_type = 'contradicts'
-                      AND ((source_id = ? AND target_id = ?)
-                        OR (source_id = ? AND target_id = ?))
-                    """,
-                    (older_id, newer_id, newer_id, older_id),
-                )
                 self._sync_belief_active_if_resolved(conn, older_id, resolved_at)
                 self._sync_belief_active_if_resolved(conn, newer_id, resolved_at)
 

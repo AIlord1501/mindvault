@@ -477,3 +477,80 @@ test("workspace reloads graph on dropdown change and surfaces structured API err
   assert.match(docsList.children[0].children[0].textContent, /\[FAILED\] scan\.pdf/);
   assert.equal(docsList.querySelector('[data-inspect-doc="d-fail"]'), null);
 });
+
+test("workspace supports one-click document belief extraction and centered orphan graphs", async () => {
+  const doc = createWorkspaceDoc();
+  const calledUrls = [];
+
+  const ws = new WorkspaceController({
+    document: doc,
+    d3: d3Lite,
+    fetch: async (url) => {
+      calledUrls.push(url);
+      if (url.endsWith("/api/v1/documents?limit=50")) {
+        return {
+          ok: true,
+          json: async () => ({
+            documents: [
+              {
+                id: "doc-1",
+                filename: "notes.md",
+                file_type: "markdown",
+                status: "indexed",
+                chunk_count: 1
+              }
+            ]
+          })
+        };
+      }
+      if (url.endsWith("/api/v1/documents/doc-1")) {
+        return {
+          ok: true,
+          json: async () => ({
+            id: "doc-1",
+            filename: "notes.md",
+            chunks: [{ id: "chk-1", chunk_index: 0, epoch: 1, token_count: 12, content: "Local SQLite stores chunks." }]
+          })
+        };
+      }
+      if (url.endsWith("/api/v1/beliefs/extract/chk-1")) {
+        return {
+          ok: true,
+          json: async () => ({ extracted_count: 2, contradictions: [] })
+        };
+      }
+      if (url.includes("/api/v1/graph/concepts")) {
+        return {
+          ok: true,
+          json: async () => ({
+            graph_type: "concepts",
+            nodes: [
+              { id: "o1", node_type: "chunk", label: "Solo Note", epoch: 1, degree: 0, orphan: true }
+            ],
+            edges: [],
+            stats: { node_count: 1, edge_count: 0, orphan_count: 1 }
+          })
+        };
+      }
+      return { ok: true, json: async () => ({}) };
+    }
+  });
+
+  await ws.loadDocuments();
+  const extractBtn = doc.getElementById("research-documents-list").querySelector('[data-extract-doc="doc-1"]');
+  assert.ok(extractBtn, "Indexed document must show an Extract Beliefs button");
+  extractBtn.dispatchEvent({ type: "click" });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(calledUrls.some((u) => u.endsWith("/api/v1/beliefs/extract/chk-1")));
+  assert.match(doc.getElementById("ingest-status").textContent, /Extracted 2 belief\(s\)/);
+
+  // Orphan-only graph centers nodes rather than cramming them into bottom margin (height - 34 = 306).
+  await ws.loadGraph();
+  const graphHost = doc.getElementById("chart-knowledge-graph");
+  const svg = graphHost.children[0];
+  assert.ok(svg, "Graph SVG should be rendered");
+  const circle = svg.querySelector("circle");
+  if (circle) {
+    assert.equal(circle.getAttribute("cy"), "170");
+  }
+});

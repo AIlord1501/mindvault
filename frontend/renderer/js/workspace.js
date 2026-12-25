@@ -93,16 +93,32 @@
       placed.set(node.id, pos);
     });
 
-    orphans.forEach((node, idx) => {
-      const col = idx % 6;
-      const row = Math.floor(idx / 6);
-      const pos = {
-        ...node,
-        _x: 42 + col * 72,
-        _y: height - 34 - row * 28
-      };
-      placed.set(node.id, pos);
-    });
+    if (connected.length === 0 && orphans.length > 0) {
+      const ringRadius = Math.min(width, height) * 0.30;
+      orphans.forEach((node, idx) => {
+        if (orphans.length === 1) {
+          placed.set(node.id, { ...node, _x: cx, _y: cy });
+        } else {
+          const angle = (idx * 2 * Math.PI) / orphans.length - Math.PI / 2;
+          placed.set(node.id, {
+            ...node,
+            _x: cx + Math.cos(angle) * ringRadius,
+            _y: cy + Math.sin(angle) * ringRadius
+          });
+        }
+      });
+    } else {
+      orphans.forEach((node, idx) => {
+        const col = idx % 6;
+        const row = Math.floor(idx / 6);
+        const pos = {
+          ...node,
+          _x: 42 + col * 72,
+          _y: height - 34 - row * 28
+        };
+        placed.set(node.id, pos);
+      });
+    }
 
     const positionedNodes = nodes.map((n) => placed.get(n.id));
     const positionedEdges = edges
@@ -525,6 +541,9 @@
         } else if (eventType === "citation" && data) {
           this.state.chatCitations.push(data);
           this.appendCitationChip(citationsRow, data);
+          if (this.state.chatCitations.length === 1) {
+            this.showCitationDetails(data);
+          }
         } else if (eventType === "answer_section" && data) {
           stepsList.appendChild(
             createEl(
@@ -772,9 +791,31 @@
             this.doc,
             "p",
             "inspector-subtitle",
-            `Epoch ${center.epoch} | Degree ${center.degree} | Connected neighbors: ${Math.max(0, (sub.nodes || []).length - 1)}`
+            `Epoch ${center.epoch} | Degree ${center.degree} | Connected neighbors: ${Math.max(0, (sub.nodes || []).length - 1)}` +
+              (center.filename ? ` | Source: ${center.filename}` : "")
           )
         );
+        const meta = center.metadata && typeof center.metadata === "object" ? center.metadata : {};
+        const excerpt = String(meta.belief_text || meta.excerpt || "").trim();
+        if (excerpt) {
+          box.appendChild(createEl(this.doc, "p", "citation-excerpt", excerpt.slice(0, 320)));
+        }
+        const subNodes = new Map((sub.nodes || []).map((n) => [n.id, n]));
+        const neighborEdges = (sub.edges || []).filter(
+          (e) => e.source === nodeId || e.target === nodeId
+        );
+        if (neighborEdges.length > 0) {
+          const list = createEl(this.doc, "ul", "disclosure-steps");
+          neighborEdges.slice(0, 6).forEach((edge) => {
+            const otherId = edge.source === nodeId ? edge.target : edge.source;
+            const other = subNodes.get(otherId);
+            const otherLabel = other ? `[${other.node_type}] ${other.label}` : otherId;
+            list.appendChild(
+              createEl(this.doc, "li", "step-status", `${edge.edge_type} -> ${otherLabel}`)
+            );
+          });
+          box.appendChild(list);
+        }
       } catch (err) {
         box.replaceChildren(
           createEl(this.doc, "p", "muted", err ? err.message : "Node inspection failed.")
@@ -905,6 +946,13 @@
           item.appendChild(createEl(this.doc, "span", "research-doc-name", label));
           const actions = createEl(this.doc, "div", "brief-controls");
           if (Number(d.chunk_count || 0) > 0) {
+            const extractDocBtn = createEl(this.doc, "button", "btn-secondary", "Extract Beliefs");
+            extractDocBtn.type = "button";
+            extractDocBtn.setAttribute("data-extract-doc", d.id);
+            extractDocBtn.addEventListener("click", () => {
+              void this.extractBeliefsForDocument(d.id, d.filename, extractDocBtn);
+            });
+            actions.appendChild(extractDocBtn);
             const inspectBtn = createEl(this.doc, "button", "btn-secondary", "Inspect Chunks");
             inspectBtn.type = "button";
             inspectBtn.setAttribute("data-inspect-doc", d.id);
@@ -926,6 +974,69 @@
         listEl.replaceChildren(
           createEl(this.doc, "p", "muted", err ? err.message : "Failed to load documents.")
         );
+      }
+    }
+
+    async extractBeliefsForDocument(docId, filename, triggerBtn) {
+      const statusEl = this.doc && this.doc.getElementById("ingest-status");
+      if (triggerBtn) {
+        triggerBtn.disabled = true;
+      }
+      if (statusEl) {
+        statusEl.textContent = `Loading chunks for '${filename || docId}' to extract beliefs...`;
+      }
+      try {
+        const docData = await this.apiRequest(`/api/v1/documents/${encodeURIComponent(docId)}`);
+        const chunks = Array.isArray(docData.chunks) ? docData.chunks : [];
+        if (chunks.length === 0) {
+          if (statusEl) {
+            statusEl.textContent = `No indexed chunks found for '${filename || docId}'.`;
+          }
+          return;
+        }
+        let extractedTotal = 0;
+        let contradictionsTotal = 0;
+        let failedChunks = 0;
+        let lastErr = null;
+        for (let i = 0; i < chunks.length; i += 1) {
+          const chk = chunks[i];
+          if (statusEl) {
+            statusEl.textContent =
+              `Extracting beliefs from '${filename || docId}' ` +
+              `(chunk ${i + 1}/${chunks.length})...`;
+          }
+          try {
+            const res = await this.apiRequest(
+              `/api/v1/beliefs/extract/${encodeURIComponent(chk.id)}`,
+              { method: "POST", body: "{}" }
+            );
+            extractedTotal += Number(res.extracted_count || 0);
+            contradictionsTotal += Array.isArray(res.contradictions) ? res.contradictions.length : 0;
+          } catch (err) {
+            failedChunks += 1;
+            lastErr = err ? err.message : "Extraction error";
+          }
+        }
+        if (statusEl) {
+          const baseMsg =
+            `Extracted ${extractedTotal} belief(s) and detected ${contradictionsTotal} ` +
+            `contradiction(s) from '${filename || docId}'.`;
+          statusEl.textContent = failedChunks
+            ? `${baseMsg} (${failedChunks} chunk(s) failed: ${lastErr})`
+            : baseMsg;
+        }
+        await this.inspectDocumentChunks(docId);
+        if (this.onAfterMutate) {
+          this.onAfterMutate();
+        }
+      } catch (err) {
+        if (statusEl) {
+          statusEl.textContent = err ? err.message : "Document belief extraction failed.";
+        }
+      } finally {
+        if (triggerBtn) {
+          triggerBtn.disabled = false;
+        }
       }
     }
 

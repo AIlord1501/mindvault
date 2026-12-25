@@ -8,7 +8,11 @@ const net = require("node:net");
 const path = require("node:path");
 const vm = require("node:vm");
 
-const { BackendManager, checkLocalHealth } = require("../backendManager");
+const {
+  BackendManager,
+  checkLocalHealth,
+  resolveDefaultPythonExecutable
+} = require("../backendManager");
 
 const PRELOAD_PATH = path.resolve(__dirname, "..", "preload.js");
 
@@ -211,4 +215,31 @@ test("BackendManager spawns a managed loopback process, polls until healthy, and
 
   const afterStop = await checkLocalHealth(port, 500);
   assert.equal(afterStop.ok, false, "Managed backend child process must be terminated on stop()");
+});
+
+test("resolveDefaultPythonExecutable prefers MINDVAULT_PYTHON, then .venv, then system python", () => {
+  const cwd = path.resolve("C:/repo");
+  const expectedWinVenv = path.join(cwd, ".venv", "Scripts", "python.exe");
+  const expectedPosixVenv = path.join(cwd, ".venv", "bin", "python");
+
+  assert.equal(
+    resolveDefaultPythonExecutable(cwd, { MINDVAULT_PYTHON: "D:/custom/python.exe" }, "win32", () => true),
+    "D:/custom/python.exe"
+  );
+  assert.equal(
+    resolveDefaultPythonExecutable(cwd, {}, "win32", (p) => p === expectedWinVenv),
+    expectedWinVenv
+  );
+  assert.equal(
+    resolveDefaultPythonExecutable(cwd, {}, "linux", (p) => p === expectedPosixVenv),
+    expectedPosixVenv
+  );
+  assert.equal(
+    resolveDefaultPythonExecutable(cwd, {}, "win32", () => false),
+    "python"
+  );
+  assert.equal(
+    resolveDefaultPythonExecutable(cwd, {}, "linux", () => false),
+    "python3"
+  );
 });

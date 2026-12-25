@@ -63,6 +63,24 @@ def find_local_ollama_binary() -> Optional[str]:
     return None
 
 
+def has_local_ollama_models_on_disk() -> bool:
+    """Return True if at least one Ollama model manifest exists locally on disk."""
+    models_root_env = os.getenv("OLLAMA_MODELS", "").strip()
+    models_root = Path(models_root_env).expanduser() if models_root_env else (
+        Path.home() / ".ollama" / "models"
+    )
+    manifests_dir = models_root / "manifests"
+    try:
+        if not manifests_dir.is_dir():
+            return False
+        for path in manifests_dir.rglob("*"):
+            if path.is_file() and path.stat().st_size > 0:
+                return True
+    except OSError:
+        return False
+    return False
+
+
 def _probe_ollama_tags(base_url: str, timeout: float = 2.0) -> bool:
     try:
         with httpx.Client(base_url=base_url, timeout=timeout, trust_env=False) as client:
@@ -75,7 +93,8 @@ def _probe_ollama_tags(base_url: str, timeout: float = 2.0) -> bool:
 def ensure_local_ollama_running(
     base_url: str = "http://127.0.0.1:11434",
     *,
-    startup_timeout_seconds: float = 8.0,
+    startup_timeout_seconds: float = 25.0,
+    wait_for_ready: bool = True,
     spawn_fn: Optional[Callable[..., Any]] = None,
 ) -> bool:
     """Start headless `ollama serve` on loopback if Ollama is installed and not yet running."""
@@ -86,7 +105,7 @@ def ensure_local_ollama_running(
     except ValueError:
         return False
 
-    if _probe_ollama_tags(safe_url, timeout=2.5):
+    if _probe_ollama_tags(safe_url, timeout=0.75):
         return True
 
     auto_raw = os.getenv("MINDVAULT_OLLAMA_AUTO_START", "true").strip().lower()
@@ -94,48 +113,50 @@ def ensure_local_ollama_running(
         return False
 
     with _OLLAMA_SPAWN_LOCK:
-        if _probe_ollama_tags(safe_url, timeout=2.0):
+        if _probe_ollama_tags(safe_url, timeout=0.75):
             return True
 
         now = time.monotonic()
-        if (
+        in_cooldown = (
             spawn_fn is None
             and _LAST_OLLAMA_SPAWN_AT > 0.0
             and (now - _LAST_OLLAMA_SPAWN_AT) < _OLLAMA_SPAWN_COOLDOWN_SECONDS
-        ):
-            return False
+        )
+        if not in_cooldown:
+            ollama_bin = find_local_ollama_binary()
+            if ollama_bin is None and spawn_fn is None:
+                return False
 
-        ollama_bin = find_local_ollama_binary()
-        if ollama_bin is None and spawn_fn is None:
-            return False
+            parsed = urlparse(safe_url)
+            host = parsed.hostname or "127.0.0.1"
+            port = parsed.port or 11434
+            child_env = {**os.environ, "OLLAMA_HOST": f"{host}:{port}"}
+            cmd = [ollama_bin or "ollama", "serve"]
 
-        parsed = urlparse(safe_url)
-        host = parsed.hostname or "127.0.0.1"
-        port = parsed.port or 11434
-        child_env = {**os.environ, "OLLAMA_HOST": f"{host}:{port}"}
-        cmd = [ollama_bin or "ollama", "serve"]
-
-        try:
-            if spawn_fn is not None:
-                spawn_fn(cmd, env=child_env)
-            else:
-                kwargs: dict[str, Any] = {
-                    "env": child_env,
-                    "stdin": subprocess.DEVNULL,
-                    "stdout": subprocess.DEVNULL,
-                    "stderr": subprocess.DEVNULL,
-                    "shell": False,
-                }
-                if sys.platform == "win32":
-                    no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-                    detached = getattr(subprocess, "DETACHED_PROCESS", 0)
-                    kwargs["creationflags"] = no_window | detached
+            try:
+                if spawn_fn is not None:
+                    spawn_fn(cmd, env=child_env)
                 else:
-                    kwargs["start_new_session"] = True
-                subprocess.Popen(cmd, **kwargs)
-                _LAST_OLLAMA_SPAWN_AT = time.monotonic()
-        except Exception:
-            return False
+                    kwargs: dict[str, Any] = {
+                        "env": child_env,
+                        "stdin": subprocess.DEVNULL,
+                        "stdout": subprocess.DEVNULL,
+                        "stderr": subprocess.DEVNULL,
+                        "shell": False,
+                    }
+                    if sys.platform == "win32":
+                        no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                        detached = getattr(subprocess, "DETACHED_PROCESS", 0)
+                        kwargs["creationflags"] = no_window | detached
+                    else:
+                        kwargs["start_new_session"] = True
+                    subprocess.Popen(cmd, **kwargs)
+                    _LAST_OLLAMA_SPAWN_AT = time.monotonic()
+            except Exception:
+                return False
+
+    if not wait_for_ready:
+        return False
 
     deadline = time.monotonic() + max(0.5, float(startup_timeout_seconds))
     while time.monotonic() < deadline:
@@ -395,18 +416,21 @@ class LlamaCppProvider(BaseLLMProvider):
 class OllamaProvider(BaseLLMProvider):
     """Optional loopback-only Ollama adapter (never calls remote hosts or /api/pull)."""
 
+    _AVAILABILITY_TTL_SECONDS: float = 10.0
+
     def __init__(
         self,
         *,
         base_url: str = "http://127.0.0.1:11434",
         model: str = "",
-        timeout_seconds: float = 30.0,
+        timeout_seconds: float = 180.0,
         http_transport: Optional[httpx.BaseTransport] = None,
         auto_start_daemon: Optional[bool] = None,
     ) -> None:
         self._base_url = validate_loopback_http_url(base_url, field_name="ollama_base_url")
         self._configured_model = model.strip()
         self._detected_model: Optional[str] = None
+        self._last_available_at: float = 0.0
         self._timeout = float(timeout_seconds)
         if self._timeout <= 0.0:
             raise ValueError("timeout_seconds must be positive.")
@@ -454,13 +478,22 @@ class OllamaProvider(BaseLLMProvider):
             return (models if isinstance(models, list) else []), None
         except Exception as exc:
             if allow_autostart and self._auto_start_daemon:
-                if ensure_local_ollama_running(self._base_url):
+                if ensure_local_ollama_running(self._base_url, startup_timeout_seconds=25.0):
                     return self._fetch_local_models(allow_autostart=False)
             return None, f"Local Ollama is unreachable at {self._base_url}: {exc}"
 
     def is_available(self) -> tuple[bool, Optional[str]]:
+        if (
+            self._transport is None
+            and (self._configured_model or self._detected_model)
+            and self._last_available_at > 0.0
+            and (time.monotonic() - self._last_available_at) < self._AVAILABILITY_TTL_SECONDS
+        ):
+            return True, None
+
         models, fetch_error = self._fetch_local_models()
         if models is None:
+            self._last_available_at = 0.0
             return False, fetch_error
 
         names = [str(m.get("name", "")).strip() for m in models if isinstance(m, dict)]
@@ -468,21 +501,25 @@ class OllamaProvider(BaseLLMProvider):
 
         if self._configured_model:
             if not self._matches_local_tag(names):
+                self._last_available_at = 0.0
                 return (
                     False,
                     f"Ollama model '{self._configured_model}' is not pulled locally "
                     "(offline mode).",
                 )
+            self._last_available_at = time.monotonic()
             return True, None
 
         chosen = _select_best_ollama_model(models)
         if not chosen:
+            self._last_available_at = 0.0
             return (
                 False,
                 "No local Ollama models installed. Run 'ollama pull <model>' "
                 "or set MINDVAULT_OLLAMA_MODEL.",
             )
         self._detected_model = chosen
+        self._last_available_at = time.monotonic()
         return True, None
 
     @staticmethod
@@ -532,7 +569,7 @@ class OllamaProvider(BaseLLMProvider):
                 raise LLMUnavailableError(reason or "No local Ollama model available.")
 
         try:
-            req_body = {
+            req_body: dict[str, Any] = {
                 "model": active_model,
                 "messages": [
                     {"role": "system", "content": system_prompt},
@@ -544,10 +581,13 @@ class OllamaProvider(BaseLLMProvider):
                     "num_predict": max(1, int(max_tokens)),
                 },
             }
+            if "return only valid json" in system_prompt.lower():
+                req_body["format"] = "json"
             with self._make_client() as client:
                 with client.stream("POST", "/api/chat", json=req_body) as resp:
                     if resp.status_code == 404 and not self._configured_model:
                         self._detected_model = None
+                        self._last_available_at = 0.0
                         ok, _reason = self.is_available()
                         retry_model = self._detected_model
                         if ok and retry_model and retry_model != active_model:
@@ -562,9 +602,13 @@ class OllamaProvider(BaseLLMProvider):
         except LLMCancelledError:
             raise
         except LLMError:
+            self._last_available_at = 0.0
             raise
         except httpx.HTTPError as exc:
-            if self._auto_start_daemon and ensure_local_ollama_running(self._base_url):
+            self._last_available_at = 0.0
+            if self._auto_start_daemon and ensure_local_ollama_running(
+                self._base_url, startup_timeout_seconds=25.0
+            ):
                 raise LLMUnavailableError(
                     "Local Ollama restarted in background; please retry your query."
                 ) from exc
@@ -572,6 +616,7 @@ class OllamaProvider(BaseLLMProvider):
                 f"Failed communicating with local Ollama at {self._base_url}: {exc}"
             ) from exc
         except Exception as exc:
+            self._last_available_at = 0.0
             raise LLMGenerationError(f"Ollama generation failed: {exc}") from exc
 
 

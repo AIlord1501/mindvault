@@ -1,6 +1,7 @@
 "use strict";
 
 const { EventEmitter } = require("node:events");
+const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
 const { spawn } = require("node:child_process");
@@ -18,6 +19,33 @@ function resolveBackendPort(env = process.env) {
 
 function buildBackendUrl(port) {
   return `http://127.0.0.1:${port}`;
+}
+
+function resolveDefaultPythonExecutable(
+  cwd,
+  env = process.env,
+  platform = process.platform,
+  existsSync = fs.existsSync
+) {
+  const configured = env && typeof env.MINDVAULT_PYTHON === "string"
+    ? env.MINDVAULT_PYTHON.trim()
+    : "";
+  if (configured) {
+    return configured;
+  }
+  const baseDir = cwd || path.resolve(__dirname, "..");
+  const venvPython =
+    platform === "win32"
+      ? path.join(baseDir, ".venv", "Scripts", "python.exe")
+      : path.join(baseDir, ".venv", "bin", "python");
+  try {
+    if (existsSync(venvPython)) {
+      return venvPython;
+    }
+  } catch (_err) {
+    // Fall back to system Python if filesystem probe fails.
+  }
+  return platform === "win32" ? "python" : "python3";
 }
 
 function checkLocalHealth(port, timeoutMs = 1500) {
@@ -73,10 +101,10 @@ class BackendManager extends EventEmitter {
     super();
     this.port = options.port || resolveBackendPort(options.env || process.env);
     this.backendUrl = buildBackendUrl(this.port);
+    this.cwd = options.cwd || path.resolve(__dirname, "..");
     this.pythonExecutable =
       options.pythonExecutable ||
-      process.env.MINDVAULT_PYTHON ||
-      (process.platform === "win32" ? "python" : "python3");
+      resolveDefaultPythonExecutable(this.cwd, options.env || process.env);
     this.launcherPath =
       options.launcherPath || path.resolve(__dirname, "..", "run.py");
     this.spawnArgs = options.spawnArgs || [
@@ -86,7 +114,6 @@ class BackendManager extends EventEmitter {
       "--port",
       String(this.port)
     ];
-    this.cwd = options.cwd || path.resolve(__dirname, "..");
     this.skipSpawn = Boolean(
       options.skipSpawn ?? process.env.MINDVAULT_SKIP_BACKEND_SPAWN === "1"
     );
@@ -371,5 +398,6 @@ module.exports = {
   BackendManager,
   buildBackendUrl,
   checkLocalHealth,
-  resolveBackendPort
+  resolveBackendPort,
+  resolveDefaultPythonExecutable
 };

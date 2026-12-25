@@ -9,7 +9,12 @@ from pathlib import Path
 import httpx
 
 from app.core.config import validate_loopback_http_url
-from app.models.llm import _select_best_ollama_model, ensure_local_ollama_running
+from app.models.llm import (
+    _select_best_ollama_model,
+    ensure_local_ollama_running,
+    find_local_ollama_binary,
+    has_local_ollama_models_on_disk,
+)
 
 _TRUTHY_DISABLE = frozenset({"0", "false", "no", "off"})
 _PREFERRED_HF_EMBED_MODELS = (
@@ -33,24 +38,56 @@ def _discover_gguf(models_dir: Path) -> str:
     return ""
 
 
-def _discover_loopback_ollama(ollama_base_url: str) -> str:
+def _ollama_autostart_enabled() -> bool:
+    raw = os.getenv("MINDVAULT_OLLAMA_AUTO_START", "true").strip().lower()
+    return raw not in _TRUTHY_DISABLE
+
+
+def _discover_loopback_ollama(ollama_base_url: str) -> tuple[bool, str]:
     try:
         safe_url = validate_loopback_http_url(ollama_base_url, field_name="ollama_base_url")
     except ValueError:
-        return ""
+        return False, ""
+
+    # 1. Fast probe: already running loopback Ollama daemon.
     try:
-        # Start local headless `ollama serve` if installed locally and not yet reachable.
-        if not ensure_local_ollama_running(safe_url, startup_timeout_seconds=6.0):
-            return ""
         # Disable environment proxies so probe traffic stays strictly on loopback.
+        with httpx.Client(base_url=safe_url, timeout=1.5, trust_env=False) as client:
+            resp = client.get("/api/tags")
+        if resp.status_code == 200:
+            models = (resp.json() or {}).get("models") or []
+            chosen = _select_best_ollama_model(models if isinstance(models, list) else [])
+            if chosen:
+                return True, chosen
+    except Exception:
+        pass
+
+    if not _ollama_autostart_enabled():
+        return False, ""
+
+    ollama_bin = find_local_ollama_binary()
+    if ollama_bin is None:
+        return False, ""
+
+    # 2. Installed binary + local model manifests on disk: spawn headless non-blocking so
+    #    backend binds 127.0.0.1:8765 immediately while `ollama serve` finishes warming up.
+    if has_local_ollama_models_on_disk():
+        ensure_local_ollama_running(safe_url, wait_for_ready=False)
+        return True, ""
+
+    # 3. Custom model directory fallback: wait up to 15s and confirm via /api/tags.
+    try:
+        if not ensure_local_ollama_running(safe_url, startup_timeout_seconds=15.0):
+            return False, ""
         with httpx.Client(base_url=safe_url, timeout=3.0, trust_env=False) as client:
             resp = client.get("/api/tags")
         if resp.status_code != 200:
-            return ""
+            return False, ""
         models = (resp.json() or {}).get("models") or []
-        return _select_best_ollama_model(models if isinstance(models, list) else [])
+        chosen = _select_best_ollama_model(models if isinstance(models, list) else [])
+        return (bool(chosen), chosen)
     except Exception:
-        return ""
+        return False, ""
 
 
 def _is_valid_hf_embed_dir(path: Path) -> bool:
@@ -110,11 +147,12 @@ def apply_local_autodiscovery(
             applied["MINDVAULT_LLM_PROVIDER"] = "llamacpp"
             applied["MINDVAULT_LLM_MODEL_PATH"] = gguf_path
         else:
-            ollama_model = _discover_loopback_ollama(ollama_base_url)
-            if ollama_model:
+            ollama_ready, ollama_model = _discover_loopback_ollama(ollama_base_url)
+            if ollama_ready:
                 os.environ["MINDVAULT_LLM_PROVIDER"] = "ollama"
                 applied["MINDVAULT_LLM_PROVIDER"] = "ollama"
-                applied["detected_ollama_model"] = ollama_model
+                if ollama_model:
+                    applied["detected_ollama_model"] = ollama_model
             else:
                 os.environ["MINDVAULT_LLM_PROVIDER"] = "extractive"
                 applied["MINDVAULT_LLM_PROVIDER"] = "extractive"

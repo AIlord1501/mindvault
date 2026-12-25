@@ -620,3 +620,86 @@ test("dashboard renders 6 views, click-to-explore, flashcards, contradictions, a
   renderDecayHeatmap(isolated, { cells: [] }, { d3: d3Lite });
   renderHealthRadar(isolated, { total_chunks: 0, axes: [] }, { d3: d3Lite });
 });
+
+test("dashboard offers Practice Upcoming Flashcards when chunks exist but none are past due", async () => {
+  const doc = createDashboardFixtureDoc();
+  const requestedUrls = [];
+  const ctrl = new DashboardController({
+    document: doc,
+    d3: d3Lite,
+    fetch: async (url) => {
+      requestedUrls.push(url);
+      if (url.includes("/api/v1/dashboard/overview")) {
+        return {
+          ok: true,
+          json: async () => ({
+            kpis: {
+              total_documents: 1,
+              total_chunks: 2,
+              due_flashcards: 0,
+              open_contradictions: 0,
+              active_beliefs: 1,
+              average_retention: 1.0,
+              health_score: 0.9
+            },
+            belief_drift: { epochs: [] },
+            concept_velocity: { epochs: [], concepts: [] },
+            decay: { cells: [] },
+            health: { overall_score: 0.9, total_chunks: 2, axes: [] },
+            review_queue: { items: [] },
+            contradictions: { items: [] },
+            latest_brief: null
+          })
+        };
+      }
+      if (url.includes("/api/v1/briefs")) {
+        return { ok: true, json: async () => ({ items: [] }) };
+      }
+      if (url.includes("/api/v1/review/queue") && url.includes("include_upcoming=true")) {
+        const withAns = url.includes("include_answer=true");
+        return {
+          ok: true,
+          json: async () => ({
+            items: [
+              {
+                chunk_id: "c-up-1",
+                filename: "fresh.md",
+                chunk_index: 0,
+                epoch: 1,
+                retention: 0.99,
+                stability: 1.0,
+                flashcard: withAns
+                  ? { prompt: "What stores chunks?", answer: "SQLite WAL.", key_beliefs: [] }
+                  : { prompt: "What stores chunks?", hint: "Database" }
+              }
+            ]
+          })
+        };
+      }
+      return { ok: true, json: async () => ({}) };
+    }
+  });
+
+  const collectText = (el) =>
+    `${el.textContent || ""} ${(el.children || []).map(collectText).join(" ")}`;
+
+  await ctrl.refresh();
+  const fcHost = doc.getElementById("flashcards-container");
+  const practiceBtn = fcHost.querySelector('[data-action="practice-upcoming-flashcards"]');
+  assert.ok(practiceBtn, "Should offer Practice Upcoming Flashcards button for fresh vaults");
+  practiceBtn.click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(requestedUrls.some((u) => u.includes("include_upcoming=true")));
+  assert.match(collectText(fcHost), /What stores chunks\?/);
+
+  const revealBtn = fcHost.querySelector('[data-action="reveal-flashcard"]');
+  assert.ok(revealBtn, "Reveal button should render for upcoming flashcard");
+  revealBtn.click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(
+    requestedUrls.some(
+      (u) => u.includes("include_upcoming=true") && u.includes("include_answer=true")
+    )
+  );
+  assert.match(collectText(fcHost), /SQLite WAL\./);
+});

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import logging
 import shutil
 import threading
@@ -84,7 +85,6 @@ class ChromaVectorStore:
                         stop_fn()
                     except Exception:
                         pass
-            self._release_shared_systems()
 
     def _quarantine_corrupt_dir(self) -> Optional[str]:
         """Stop active Chroma client and move corrupted persist directory aside."""
@@ -100,6 +100,7 @@ class ChromaVectorStore:
                 except Exception:
                     pass
         self._release_shared_systems()
+        gc.collect()
 
         if not self._persist_dir.exists():
             return None
@@ -393,3 +394,4 @@ class ChromaVectorStore:
                     except Exception:
                         pass
             self._release_shared_systems()
+            gc.collect()

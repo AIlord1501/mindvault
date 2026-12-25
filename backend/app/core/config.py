@@ -128,7 +128,7 @@ class Settings:
     llm_n_gpu_layers: int = 0
     ollama_base_url: str = "http://127.0.0.1:11434"
     ollama_model: str = ""
-    ollama_timeout_seconds: float = 30.0
+    ollama_timeout_seconds: float = 180.0
     chat_max_subquestions: int = 3
     chat_max_context_chunks: int = 12
     belief_dedup_threshold: float = 0.90
@@ -309,7 +309,7 @@ class Settings:
         llm_n_gpu_layers = _parse_int("MINDVAULT_LLM_N_GPU_LAYERS", 0)
         ollama_base_url = os.getenv("MINDVAULT_OLLAMA_BASE_URL", "http://127.0.0.1:11434").strip()
         ollama_model = os.getenv("MINDVAULT_OLLAMA_MODEL", "").strip()
-        ollama_timeout_seconds = _parse_float("MINDVAULT_OLLAMA_TIMEOUT_SECONDS", 120.0)
+        ollama_timeout_seconds = _parse_float("MINDVAULT_OLLAMA_TIMEOUT_SECONDS", 180.0)
         chat_max_subquestions = _parse_int("MINDVAULT_CHAT_MAX_SUBQUESTIONS", 3)
         chat_max_context_chunks = _parse_int("MINDVAULT_CHAT_MAX_CONTEXT_CHUNKS", 12)
         belief_dedup_threshold = _parse_float("MINDVAULT_BELIEF_DEDUP_THRESHOLD", 0.90)

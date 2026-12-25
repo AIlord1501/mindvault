@@ -536,6 +536,7 @@
         flashcardAnswer: null,
         flashcardKeyBeliefs: null,
         flashcardFeedback: null,
+        flashcardIncludeUpcoming: false,
         selectedInspector: null
       };
       this._eventsWired = false;
@@ -757,6 +758,7 @@
           this.apiRequest("/api/v1/briefs?limit=10")
         ]);
         this.state.overview = overview;
+        this.state.flashcardIncludeUpcoming = false;
         this.state.briefsHistory = Array.isArray(briefsResp.items) ? briefsResp.items : [];
         if (!this.state.activeBrief && overview.latest_brief) {
           this.state.activeBrief = overview.latest_brief;
@@ -803,6 +805,27 @@
       }
     }
 
+    async loadUpcomingFlashcards() {
+      this.setError(null);
+      try {
+        const qs = this.buildQueryParams({ include_upcoming: "true", limit: "20" });
+        const upcomingQueue = await this.apiRequest(`/api/v1/review/queue${qs}`);
+        if (!this.state.overview) {
+          this.state.overview = {};
+        }
+        this.state.overview.review_queue = upcomingQueue;
+        this.state.flashcardIncludeUpcoming = true;
+        this.state.flashcardIndex = 0;
+        this.state.flashcardRevealed = false;
+        this.state.flashcardAnswer = null;
+        this.state.flashcardKeyBeliefs = null;
+        this.state.flashcardFeedback = null;
+        this.renderFlashcards();
+      } catch (err) {
+        this.setError(err ? err.message : "Failed to load upcoming flashcards.");
+      }
+    }
+
     async revealCurrentFlashcard() {
       const queue = this.state.overview && this.state.overview.review_queue;
       const items = (queue && queue.items) || [];
@@ -811,7 +834,11 @@
         return;
       }
       try {
-        const qs = this.buildQueryParams({ include_answer: "true", limit: "20" });
+        const extra = { include_answer: "true", limit: "20" };
+        if (this.state.flashcardIncludeUpcoming) {
+          extra.include_upcoming = "true";
+        }
+        const qs = this.buildQueryParams(extra);
         const revealedQueue = await this.apiRequest(`/api/v1/review/queue${qs}`);
         const match = (revealedQueue.items || []).find((x) => x.chunk_id === current.chunk_id);
         if (match && match.flashcard) {
@@ -1021,13 +1048,28 @@
       const queue = this.state.overview && this.state.overview.review_queue;
       const items = (queue && queue.items) || [];
       if (items.length === 0) {
-        container.appendChild(
-          buildEmptyState(
-            this.doc,
-            "All caught up",
-            "No memory chunks are currently below the review threshold."
-          )
+        const kpis = this.state.overview && this.state.overview.kpis;
+        const hasChunks = Number((kpis && (kpis.total_chunks || kpis.total_documents)) || 0) > 0;
+        const emptyEl = buildEmptyState(
+          this.doc,
+          "All caught up",
+          "No memory chunks are currently below the review threshold."
         );
+        if (hasChunks) {
+          const practiceBtn = createEl(
+            this.doc,
+            "button",
+            "btn-secondary flashcard-practice-upcoming-btn",
+            "Practice Upcoming Flashcards"
+          );
+          practiceBtn.type = "button";
+          practiceBtn.setAttribute("data-action", "practice-upcoming-flashcards");
+          practiceBtn.addEventListener("click", () => {
+            void this.loadUpcomingFlashcards();
+          });
+          emptyEl.appendChild(practiceBtn);
+        }
+        container.appendChild(emptyEl);
         return;
       }
 

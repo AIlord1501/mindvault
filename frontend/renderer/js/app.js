@@ -508,17 +508,22 @@ async function initDesktopShell() {
         }
       });
     }
+    let wasBackendHealthy = false;
     if (typeof window.mindvault.onBackendStatus === "function") {
       window.mindvault.onBackendStatus((status) => {
         renderBackendStatus(status);
-        if (status && status.healthy && window.MindVaultWorkspace) {
+        const isHealthy = Boolean(status && status.state === "running" && status.healthy);
+        const transitionedToHealthy = !wasBackendHealthy && isHealthy;
+        wasBackendHealthy = isHealthy;
+        if (transitionedToHealthy && window.MindVaultWorkspace) {
           void window.MindVaultWorkspace.initWorkspace().loadSystemDiagnostics();
         }
       });
     }
     const status = await window.mindvault.getBackendStatus();
     renderBackendStatus(status);
-    if (status && status.healthy && window.MindVaultWorkspace) {
+    wasBackendHealthy = Boolean(status && status.state === "running" && status.healthy);
+    if (wasBackendHealthy && window.MindVaultWorkspace) {
       void window.MindVaultWorkspace.initWorkspace().loadSystemDiagnostics();
     }
   } catch (err) {

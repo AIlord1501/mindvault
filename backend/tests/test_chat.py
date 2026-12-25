@@ -634,3 +634,61 @@ def test_ollama_background_autostart_and_smart_model_selection(
     assert state["spawned"] == 1
     assert provider.model_name == "llama3.2:latest"
     assert provider.generate(system_prompt="sys", user_prompt="usr") == "Auto-started Ollama"
+
+
+def test_ensure_local_ollama_running_polls_during_spawn_cooldown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Inside spawn cooldown, callers must poll /api/tags instead of failing immediately."""
+    monkeypatch.setenv("MINDVAULT_OLLAMA_AUTO_START", "1")
+    monkeypatch.setattr(llm_module, "_LAST_OLLAMA_SPAWN_AT", llm_module.time.monotonic())
+
+    probe_calls = {"count": 0}
+
+    def _fake_probe(_base_url: str, timeout: float = 2.0) -> bool:
+        del timeout
+        probe_calls["count"] += 1
+        return probe_calls["count"] >= 4
+
+    monkeypatch.setattr(llm_module, "_probe_ollama_tags", _fake_probe)
+    monkeypatch.setattr(llm_module.time, "sleep", lambda _s: None)
+
+    assert (
+        llm_module.ensure_local_ollama_running(
+            "http://127.0.0.1:11434",
+            startup_timeout_seconds=5.0,
+            wait_for_ready=True,
+        )
+        is True
+    )
+    assert probe_calls["count"] == 4
+
+
+def test_ollama_provider_sets_format_json_only_when_json_requested() -> None:
+    """OllamaProvider sends format=json only for strict JSON system prompts."""
+    seen_payloads: list[dict[str, object]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/tags":
+            return httpx.Response(200, json={"models": [{"name": "coder:7b"}]})
+        if request.url.path == "/api/chat":
+            seen_payloads.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(
+                200,
+                text=json.dumps({"message": {"content": '{"beliefs": []}'}, "done": True}) + "\n",
+            )
+        return httpx.Response(404)
+
+    provider = OllamaProvider(
+        base_url="http://127.0.0.1:11434",
+        model="coder:7b",
+        http_transport=httpx.MockTransport(_handler),
+        auto_start_daemon=False,
+    )
+    provider.generate(system_prompt="Normal chat prompt.", user_prompt="Hi")
+    provider.generate(
+        system_prompt='Rules: Return ONLY valid JSON: {"beliefs": []}',
+        user_prompt="Chunk",
+    )
+    assert "format" not in seen_payloads[0]
+    assert seen_payloads[1].get("format") == "json"

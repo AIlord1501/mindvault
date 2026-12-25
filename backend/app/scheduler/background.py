@@ -12,6 +12,7 @@ from typing import Any, Callable, Optional
 
 from app.core.config import Settings
 from app.db.database import DatabaseManager
+from app.models.llm import LLMUnavailableError
 from app.scheduler.insights import VaultInsightsService
 from app.scheduler.models import format_iso_datetime, utc_now
 from app.scheduler.service import RetentionService
@@ -416,20 +417,38 @@ class BackgroundJobScheduler:
             return {"skipped": False, "processed_chunks": 0, "beliefs_created": 0}
 
         processed = 0
+        failed = 0
         created = 0
         contradictions = 0
+        last_chunk_error: Optional[str] = None
         for row in rows:
-            summary = self._belief_service.extract_from_chunk(row["id"])
+            try:
+                summary = self._belief_service.extract_from_chunk(row["id"])
+            except LLMUnavailableError:
+                raise
+            except Exception as exc:
+                failed += 1
+                last_chunk_error = str(exc)
+                self._logger.warning(
+                    "Belief extraction failed for chunk %s: %s",
+                    row["id"],
+                    exc,
+                )
+                continue
             processed += 1
             created += int(summary.get("extracted_count", 0))
             contradictions += len(summary.get("contradictions", []))
 
-        return {
+        result: dict[str, Any] = {
             "skipped": False,
             "processed_chunks": processed,
+            "failed_chunks": failed,
             "beliefs_created": created,
             "contradictions_detected": contradictions,
         }
+        if last_chunk_error:
+            result["last_chunk_error"] = last_chunk_error
+        return result
 
     def _job_recalculate_retention(self) -> dict[str, Any]:
         payload = self._retention_service.get_retention_list(limit=500, offset=0)

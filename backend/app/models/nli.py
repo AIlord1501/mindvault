@@ -42,6 +42,17 @@ _STOPWORDS = frozenset(
     }
 )
 _NEGATIONS = frozenset({"not", "never", "no", "none", "without", "cannot", "cant", "never"})
+_REPLACEMENT_MARKERS = frozenset(
+    {
+        "exclusively",
+        "instead",
+        "solely",
+        "replaced",
+        "replaces",
+        "switched",
+        "migrated",
+    }
+)
 _ANTONYM_PAIRS: tuple[tuple[str, str], ...] = (
     ("offline", "online"),
     ("local", "remote"),
@@ -56,6 +67,13 @@ _ANTONYM_PAIRS: tuple[tuple[str, str], ...] = (
     ("increases", "decreases"),
     ("supports", "rejects"),
     ("required", "optional"),
+    ("sqlite", "postgresql"),
+    ("sqlite", "postgres"),
+    ("mysql", "postgresql"),
+    ("mysql", "postgres"),
+    ("synchronous", "asynchronous"),
+    ("mutable", "immutable"),
+    ("stateful", "stateless"),
 )
 
 
@@ -308,8 +326,17 @@ class HeuristicLexicalNLIAdapter(BaseNLIAdapter):
         h_nums = set(_NUMBER_RE.findall(hypothesis))
         numeric_conflict = bool(p_nums and h_nums and p_nums != h_nums)
 
+        replacement_conflict = (
+            bool((p_set | h_set) & _REPLACEMENT_MARKERS)
+            and len(shared) >= 2
+            and bool(p_content - h_content - _REPLACEMENT_MARKERS)
+            and bool(h_content - p_content - _REPLACEMENT_MARKERS)
+        )
+
         has_topic_overlap = len(shared) >= 2 or overlap_ratio >= 0.25
-        if has_topic_overlap and (neg_flip or antonym_hit or numeric_conflict):
+        if has_topic_overlap and (
+            neg_flip or antonym_hit or numeric_conflict or replacement_conflict
+        ):
             return NLIScores(contradiction=0.82, entailment=0.06, neutral=0.12)
 
         min_len = min(len(p_content), len(h_content)) or 1

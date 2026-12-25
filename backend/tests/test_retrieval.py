@@ -523,3 +523,38 @@ def test_search_validation_rejects_blank_query_and_inverted_epochs(tmp_path: Pat
             json={"query": "test", "epoch_min": 50, "epoch_max": 10},
         )
         assert bad_epoch.status_code == 422
+
+
+def test_chroma_release_shared_systems_does_not_recurse_on_other_keys(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_release_shared_systems must not recurse infinitely when cache has other entries."""
+    from app.retrieval import vector_store as vs_module
+
+    stopped: list[str] = []
+
+    class _FakeSystem:
+        def __init__(self, label: str) -> None:
+            self._label = label
+
+        def stop(self) -> None:
+            stopped.append(self._label)
+
+    target_dir = tmp_path / "chroma_target"
+    other_dir = tmp_path / "chroma_other"
+    fake_cache = {
+        str(other_dir): _FakeSystem("other"),
+        str(target_dir): _FakeSystem("target"),
+    }
+
+    class _FakeSharedClient:
+        _identifer_to_system = fake_cache
+
+    monkeypatch.setattr(vs_module, "SharedSystemClient", _FakeSharedClient)
+    store = vs_module.ChromaVectorStore(persist_dir=target_dir, collection_name="test_col")
+    store._release_shared_systems()
+
+    assert stopped == ["target"]
+    assert str(other_dir) in fake_cache
+    assert str(target_dir) not in fake_cache

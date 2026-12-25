@@ -91,13 +91,18 @@ function Ensure-LocalOllamaBackground {
 
     Write-Host "==> Starting local Ollama daemon in background..."
     Start-Process -FilePath $ollamaExe -ArgumentList @("serve") -WindowStyle Hidden | Out-Null
-    for ($i = 0; $i -lt 12; $i++) {
+    $ollamaReady = $false
+    for ($i = 0; $i -lt 30; $i++) {
         try {
             $null = Invoke-RestMethod -Uri "$baseUrl/api/tags" -TimeoutSec 1
-            return
+            $ollamaReady = $true
+            break
         } catch {
             Start-Sleep -Milliseconds 350
         }
+    }
+    if (-not $ollamaReady) {
+        Write-Host "==> Ollama is still warming up in the background; MindVault will connect automatically when ready."
     }
 }
 
