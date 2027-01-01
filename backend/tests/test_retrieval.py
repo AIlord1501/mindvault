@@ -304,7 +304,7 @@ def test_semantic_keyword_hybrid_and_rerank_search(tmp_path: Path) -> None:
             files={
                 "file": (
                     "vault_only.txt",
-                    b"Keys are stored in a vault without AES encryption here.",
+                    b"Keys are stored in a vault with encryption and cipher metadata here.",
                     "text/plain",
                 )
             },

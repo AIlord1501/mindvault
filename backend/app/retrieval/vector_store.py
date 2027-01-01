@@ -71,20 +71,23 @@ class ChromaVectorStore:
         except OSError:
             target_resolved = target_raw
 
-        cache = getattr(SharedSystemClient, "_identifer_to_system", {})
-        for key in list(cache.keys()):
-            try:
-                key_resolved = str(Path(key).resolve()) if key else ""
-            except OSError:
-                key_resolved = str(key)
-            if key == target_raw or key_resolved == target_resolved:
-                system = cache.pop(key, None)
-                stop_fn = getattr(system, "stop", None)
-                if callable(stop_fn):
-                    try:
-                        stop_fn()
-                    except Exception:
-                        pass
+        for attr_name in ("_identifer_to_system", "_identifier_to_system"):
+            cache = getattr(SharedSystemClient, attr_name, None)
+            if not isinstance(cache, dict):
+                continue
+            for key in list(cache.keys()):
+                try:
+                    key_resolved = str(Path(key).resolve()) if key else ""
+                except OSError:
+                    key_resolved = str(key)
+                if key == target_raw or key_resolved == target_resolved:
+                    system = cache.pop(key, None)
+                    stop_fn = getattr(system, "stop", None)
+                    if callable(stop_fn):
+                        try:
+                            stop_fn()
+                        except Exception:
+                            pass
 
     def _quarantine_corrupt_dir(self) -> Optional[str]:
         """Stop active Chroma client and move corrupted persist directory aside."""
